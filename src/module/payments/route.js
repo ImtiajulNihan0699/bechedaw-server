@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth, requireAdmin } from '../../middleware/auth.js';
+import { requireAuth, requireAdmin, requireBuyer } from '../../middleware/auth.js';
 import {
   createCheckoutSession,
   verifyPayment,
@@ -11,7 +11,7 @@ import {
 const router = Router();
 
 // Buyer checkout flow
-router.post('/checkout-session', requireAuth, createCheckoutSession);
+router.post('/checkout-session', requireAuth, requireBuyer, createCheckoutSession);
 router.post('/verify', requireAuth, verifyPayment);
 
 // Payment records

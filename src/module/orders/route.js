@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth, requireAdmin, requireApprovedSeller } from '../../middleware/auth.js';
+import { requireAuth, requireAdmin, requireApprovedSeller, requireBuyer } from '../../middleware/auth.js';
 import {
   createOrder,
   getMyOrders,
@@ -16,7 +16,7 @@ router.get('/my', requireAuth, getMyOrders);
 router.get('/seller', requireAuth, requireApprovedSeller, getSellerOrders);
 router.get('/admin/all', requireAuth, requireAdmin, getAllOrders);
 
-router.post('/', requireAuth, createOrder);
+router.post('/', requireAuth, requireBuyer, createOrder);
 router.get('/:id', requireAuth, getOrderById);
 router.patch('/:id/status', requireAuth, updateOrderStatus);
 

@@ -136,3 +136,22 @@ export function isOwnerOrAdmin(user, ownerId) {
   if (user.role === 'admin') return true;
   return String(ownerId) === user.id;
 }
+
+/**
+ * Purchasing is limited to plain buyer accounts.
+ *
+ * Admin and seller accounts keep every management permission they already
+ * had; this guard only blocks the act of buying, so it is applied to order
+ * creation and checkout, never to the management routes.
+ */
+export function requireBuyer(req, res, next) {
+  if (!req.user) return next(unauthorized());
+
+  if (req.user.role !== 'user') {
+    const accountType = req.user.role === 'admin' ? 'Admin' : 'Seller';
+    return next(
+      forbidden(`${accountType} accounts cannot purchase products. Please use a buyer account to make a purchase.`),
+    );
+  }
+  next();
+}
