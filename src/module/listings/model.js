@@ -19,8 +19,40 @@ export const LISTING_STATUSES = ['active', 'inactive', 'sold'];
 export const MODERATION_STATUSES = ['pending', 'approved', 'rejected'];
 export const LISTING_CONDITIONS = ['new', 'like_new', 'used', 'refurbished'];
 
-/** Only listings matching this are visible to the public. */
-export const PUBLIC_LISTING_FILTER = { status: 'active', moderationStatus: 'approved' };
+/**
+ * Seller statuses that still appear in public browsing.
+ *
+ * 'sold' is included so a listing that ran out of stock stays visible and can
+ * be labelled sold out. Only 'inactive', which the seller chooses deliberately,
+ * hides a listing from the public.
+ */
+export const PUBLIC_LISTING_STATUSES = ['active', 'sold'];
+
+/**
+ * Only listings matching this are visible to the public.
+ *
+ * Stock is deliberately NOT part of this filter. Running out of stock makes a
+ * listing unavailable, never invisible, and never changes its moderation state.
+ */
+export const PUBLIC_LISTING_FILTER = {
+  status: { $in: PUBLIC_LISTING_STATUSES },
+  moderationStatus: 'approved',
+};
+
+/** Whether a listing should be shown to anyone browsing publicly. */
+export function isPubliclyVisible(listing) {
+  return listing.moderationStatus === 'approved' && PUBLIC_LISTING_STATUSES.includes(listing.status);
+}
+
+/** Adds the derived stock fields the frontend needs to label a listing card. */
+export function withAvailability(listing) {
+  const inStock = (listing.quantity || 0) > 0;
+  return {
+    ...listing,
+    inStock,
+    availability: inStock ? 'in_stock' : 'sold_out',
+  };
+}
 
 /** Prices are stored in major units (e.g. taka) with at most 2 decimal places. */
 function validatePrice(value) {
@@ -119,6 +151,11 @@ export function buildBrowseFilter(query) {
     filter.location = { $regex: location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
   }
 
+  // Optional: let the frontend ask for in-stock items only.
+  if (query.inStock === 'true') {
+    filter.quantity = { $gt: 0 };
+  }
+
   const priceFilter = {};
   if (query.minPrice !== undefined && query.minPrice !== '') {
     priceFilter.$gte = requireNumber(query.minPrice, 'minPrice', { min: 0 });
@@ -159,8 +196,43 @@ export function buildSort(sortKey) {
 }
 
 /**
- * Attaches category and seller summaries to a list of listings.
- * Done with two extra queries rather than a $lookup to keep it easy to follow.
+ * Average rating and review count for many listings at once.
+ *
+ * One grouped query covers a whole page of listing cards, so the frontend does
+ * not need a separate summary request per card. Only visible reviews count.
+ */
+export async function getReviewSummariesByListing(listingIds) {
+  if (listingIds.length === 0) return new Map();
+
+  const summaries = await collections
+    .reviews()
+    .aggregate([
+      { $match: { listingId: { $in: listingIds }, status: 'visible' } },
+      {
+        $group: {
+          _id: '$listingId',
+          averageRating: { $avg: '$rating' },
+          totalReviews: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray();
+
+  return new Map(
+    summaries.map((summary) => [
+      summary._id.toString(),
+      {
+        averageRating: Math.round(summary.averageRating * 10) / 10,
+        totalReviews: summary.totalReviews,
+      },
+    ]),
+  );
+}
+
+/**
+ * Attaches category, seller, availability and review summary to listings.
+ * Done with a few batched queries rather than a $lookup to keep it readable,
+ * and so a page of listing cards costs a fixed number of queries.
  */
 export async function attachListingRelations(listings) {
   if (listings.length === 0) return [];
@@ -168,7 +240,7 @@ export async function attachListingRelations(listings) {
   const categoryIds = [...new Set(listings.map((listing) => String(listing.categoryId)))];
   const sellerIds = [...new Set(listings.map((listing) => String(listing.sellerId)))];
 
-  const [categories, sellers] = await Promise.all([
+  const [categories, sellers, summaryByListingId] = await Promise.all([
     collections
       .categories()
       .find({ _id: { $in: categoryIds.map((id) => toObjectId(id, 'categoryId')) } }, { projection: { name: 1, slug: 1 } })
@@ -177,15 +249,19 @@ export async function attachListingRelations(listings) {
       .users()
       .find({ _id: { $in: sellerIds.map((id) => toObjectId(id, 'sellerId')) } }, { projection: { name: 1, image: 1, shopName: 1 } })
       .toArray(),
+    getReviewSummariesByListing(listings.map((listing) => listing._id)),
   ]);
 
   const categoryById = new Map(categories.map((category) => [category._id.toString(), category]));
   const sellerById = new Map(sellers.map((seller) => [seller._id.toString(), seller]));
 
-  return listings.map((listing) => ({
-    ...listing,
-    category: categoryById.get(String(listing.categoryId)) || null,
-    // Only non-sensitive seller details are exposed publicly.
-    seller: sellerById.get(String(listing.sellerId)) || null,
-  }));
+  return listings.map((listing) =>
+    withAvailability({
+      ...listing,
+      category: categoryById.get(String(listing.categoryId)) || null,
+      // Only non-sensitive seller details are exposed publicly.
+      seller: sellerById.get(String(listing.sellerId)) || null,
+      reviewSummary: summaryByListingId.get(listing._id.toString()) || { averageRating: 0, totalReviews: 0 },
+    }),
+  );
 }

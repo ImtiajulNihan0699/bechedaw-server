@@ -13,7 +13,8 @@ import {
   attachListingRelations,
   LISTING_STATUSES,
   MODERATION_STATUSES,
-  PUBLIC_LISTING_FILTER,
+  isPubliclyVisible,
+  withAvailability,
 } from './model.js';
 
 /** Public: browse approved, active listings with search, filters and sorting. */
@@ -39,11 +40,7 @@ export const getListingById = asyncHandler(async (req, res) => {
   const listing = await listingsCollection().findOne({ _id: toObjectId(req.params.id, 'listing id') });
   if (!listing) throw notFound('Listing not found');
 
-  const isPubliclyVisible =
-    listing.status === PUBLIC_LISTING_FILTER.status &&
-    listing.moderationStatus === PUBLIC_LISTING_FILTER.moderationStatus;
-
-  if (!isPubliclyVisible && !isOwnerOrAdmin(req.user, listing.sellerId)) {
+  if (!isPubliclyVisible(listing) && !isOwnerOrAdmin(req.user, listing.sellerId)) {
     throw notFound('Listing not found');
   }
 
@@ -101,12 +98,18 @@ async function findOwnedListing(listingId, user) {
  */
 export const updateListing = asyncHandler(async (req, res) => {
   const listingId = toObjectId(req.params.id, 'listing id');
-  await findOwnedListing(listingId, req.user);
+  const listing = await findOwnedListing(listingId, req.user);
 
   const { update, contentChanged } = buildListingUpdate(req.body);
 
   if (Object.keys(update).length === 1) {
     throw badRequest('Provide at least one field to update');
+  }
+
+  // Restocking a sold-out listing brings it back on sale. The moderation
+  // status is untouched, so no admin re-approval is needed.
+  if (update.quantity !== undefined && update.quantity > 0 && listing.status === 'sold' && update.status === undefined) {
+    update.status = 'active';
   }
 
   if (contentChanged && req.user.role !== 'admin') {
@@ -125,7 +128,7 @@ export const updateListing = asyncHandler(async (req, res) => {
     { returnDocument: 'after' },
   );
 
-  sendSuccess(res, 200, updated);
+  sendSuccess(res, 200, withAvailability(updated));
 });
 
 /** Seller: mark a listing active, inactive or sold. */
@@ -141,7 +144,7 @@ export const updateListingStatus = asyncHandler(async (req, res) => {
     { returnDocument: 'after' },
   );
 
-  sendSuccess(res, 200, updated);
+  sendSuccess(res, 200, withAvailability(updated));
 });
 
 /** Seller or admin: delete a listing, unless orders already reference it. */
@@ -211,5 +214,5 @@ export const moderateListing = asyncHandler(async (req, res) => {
   );
   if (!updated) throw notFound('Listing not found');
 
-  sendSuccess(res, 200, updated);
+  sendSuccess(res, 200, withAvailability(updated));
 });

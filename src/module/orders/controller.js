@@ -2,7 +2,7 @@ import { collections } from '../../config/db.js';
 import { asyncHandler, notFound, badRequest, forbidden } from '../../utils/apiError.js';
 import { sendSuccess, sendPaginated } from '../../utils/response.js';
 import { toObjectId, getPagination, requireNumber, requireEnum } from '../../utils/validate.js';
-import { PUBLIC_LISTING_FILTER } from '../listings/model.js';
+import { isPubliclyVisible } from '../listings/model.js';
 import {
   ordersCollection,
   buildOrder,
@@ -30,8 +30,11 @@ export const createOrder = asyncHandler(async (req, res) => {
   if (!listing) throw notFound('Listing not found');
 
   // The item must be publicly on sale.
-  if (listing.status !== PUBLIC_LISTING_FILTER.status || listing.moderationStatus !== PUBLIC_LISTING_FILTER.moderationStatus) {
+  if (!isPubliclyVisible(listing)) {
     throw badRequest('This listing is not available for purchase');
+  }
+  if ((listing.quantity || 0) <= 0) {
+    throw badRequest('This listing is sold out');
   }
   if (String(listing.sellerId) === req.user.id) {
     throw badRequest('You cannot buy your own listing');
