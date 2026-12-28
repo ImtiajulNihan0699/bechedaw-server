@@ -1,0 +1,668 @@
+/**
+ * End-to-end API tests for the Bechedaw backend.
+ *
+ * Runs the real server against a DISPOSABLE test database and a local JWKS
+ * endpoint, so neither the production database nor Better Auth's signing key
+ * is involved. The test database is dropped when the run finishes.
+ *
+ *   npm test
+ */
+import 'dotenv/config.js';
+import http from 'node:http';
+import { generateKeyPair, exportJWK, SignJWT } from 'jose';
+import { MongoClient, ObjectId } from 'mongodb';
+
+const TEST_DB_NAME = 'bechedaw_test_db';
+const JWKS_PORT = 4555;
+const API_PORT = 5055;
+const BASE_URL = `http://127.0.0.1:${API_PORT}`;
+const KEY_ID = 'test-key-1';
+
+// Must be set before the app is imported, because config/env.js reads
+// process.env at module load. dotenv does not override existing values.
+process.env.DB_NAME = TEST_DB_NAME;
+process.env.PORT = String(API_PORT);
+process.env.BETTER_AUTH_JWKS_URL = `http://127.0.0.1:${JWKS_PORT}/jwks`;
+process.env.JWT_ISSUER = 'http://127.0.0.1:3000';
+process.env.JWT_AUDIENCE = 'http://127.0.0.1:3000';
+process.env.CLIENT_URL = 'http://127.0.0.1:3000';
+process.env.NODE_ENV = 'test';
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function check(name, condition, detail = '') {
+  if (condition) {
+    passed += 1;
+    console.log(`  PASS  ${name}`);
+  } else {
+    failed += 1;
+    failures.push(`${name}${detail ? ` -> ${detail}` : ''}`);
+    console.log(`  FAIL  ${name}${detail ? ` -> ${detail}` : ''}`);
+  }
+}
+
+function section(title) {
+  console.log(`\n== ${title} ==`);
+}
+
+/** Calls the API and returns { status, body }. */
+async function api(method, path, { token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const response = await fetch(`${BASE_URL}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const text = await response.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = text;
+  }
+  return { status: response.status, body: parsed };
+}
+
+async function main() {
+  // ---------------------------------------------------------------- setup
+  section('Setup');
+
+  const { privateKey, publicKey } = await generateKeyPair('EdDSA', {
+    crv: 'Ed25519',
+    extractable: true,
+  });
+  const publicJwk = { ...(await exportJWK(publicKey)), alg: 'EdDSA', use: 'sig', kid: KEY_ID };
+
+  // Local stand-in for Better Auth's /api/auth/jwks endpoint.
+  const jwksServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ keys: [publicJwk] }));
+  });
+  await new Promise((resolve) => jwksServer.listen(JWKS_PORT, '127.0.0.1', resolve));
+  check('local JWKS endpoint is serving', true);
+
+  async function mintToken(userId, { expired = false } = {}) {
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({})
+      .setProtectedHeader({ alg: 'EdDSA', kid: KEY_ID })
+      .setSubject(userId)
+      .setIssuer(process.env.JWT_ISSUER)
+      .setAudience(process.env.JWT_AUDIENCE)
+      .setIssuedAt(expired ? now - 7200 : now)
+      .setExpirationTime(expired ? now - 3600 : now + 3600)
+      .sign(privateKey);
+  }
+
+  // Seed users directly, standing in for Better Auth having created them.
+  const mongo = new MongoClient(
+    process.env.MONGODB_URI ||
+      `mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.2zg1dp9.mongodb.net/`,
+  );
+  await mongo.connect();
+  const testDb = mongo.db(TEST_DB_NAME);
+  await testDb.dropDatabase();
+
+  const adminId = new ObjectId();
+  const sellerId = new ObjectId();
+  const buyerId = new ObjectId();
+  const otherSellerId = new ObjectId();
+  const plainUserId = new ObjectId();
+
+  await testDb.collection('user').insertMany([
+    { _id: adminId, name: 'Admin', email: 'admin@test.local', role: 'admin', sellerStatus: 'not_applicable', createdAt: new Date() },
+    { _id: sellerId, name: 'Seller', email: 'seller@test.local', role: 'seller', sellerStatus: 'approved', createdAt: new Date() },
+    { _id: buyerId, name: 'Buyer', email: 'buyer@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
+    { _id: otherSellerId, name: 'Other Seller', email: 'other@test.local', role: 'seller', sellerStatus: 'approved', createdAt: new Date() },
+    { _id: plainUserId, name: 'Plain User', email: 'plain@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
+  ]);
+
+  const adminToken = await mintToken(adminId.toString());
+  const sellerToken = await mintToken(sellerId.toString());
+  const buyerToken = await mintToken(buyerId.toString());
+  const otherSellerToken = await mintToken(otherSellerId.toString());
+  const plainUserToken = await mintToken(plainUserId.toString());
+  check('seeded 5 test users and minted tokens', true);
+
+  // Start the real server.
+  await import('../src/index.js');
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+
+  // ------------------------------------------------------------- basics
+  section('Server basics');
+  {
+    const root = await api('GET', '/');
+    check('GET / responds 200', root.status === 200, `status ${root.status}`);
+
+    const health = await api('GET', '/health');
+    check('GET /health reports ok', health.status === 200 && health.body.status === 'ok');
+
+    const missing = await api('GET', '/api/does-not-exist');
+    check('unknown route returns JSON 404', missing.status === 404 && missing.body.success === false,
+      JSON.stringify(missing.body).slice(0, 80));
+  }
+
+  // --------------------------------------------------------------- auth
+  section('Authentication');
+  {
+    const noToken = await api('GET', '/api/users/me');
+    check('no token is rejected with 401', noToken.status === 401, `status ${noToken.status}`);
+
+    const garbage = await api('GET', '/api/users/me', { token: 'not-a-real-token' });
+    check('malformed token is rejected with 401', garbage.status === 401, `status ${garbage.status}`);
+
+    const expiredToken = await mintToken(buyerId.toString(), { expired: true });
+    const expired = await api('GET', '/api/users/me', { token: expiredToken });
+    check('expired token is rejected with 401', expired.status === 401, `status ${expired.status}`);
+
+    // Signed by a different key than the JWKS endpoint publishes.
+    const foreign = await generateKeyPair('EdDSA', { crv: 'Ed25519', extractable: true });
+    const foreignToken = await new SignJWT({})
+      .setProtectedHeader({ alg: 'EdDSA', kid: KEY_ID })
+      .setSubject(buyerId.toString())
+      .setIssuer(process.env.JWT_ISSUER)
+      .setAudience(process.env.JWT_AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(foreign.privateKey);
+    const forged = await api('GET', '/api/users/me', { token: foreignToken });
+    check('token signed by an unknown key is rejected', forged.status === 401, `status ${forged.status}`);
+
+    const wrongIssuer = await new SignJWT({})
+      .setProtectedHeader({ alg: 'EdDSA', kid: KEY_ID })
+      .setSubject(buyerId.toString())
+      .setIssuer('https://evil.example.com')
+      .setAudience(process.env.JWT_AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime('1h')
+      .sign(privateKey);
+    const badIssuer = await api('GET', '/api/users/me', { token: wrongIssuer });
+    check('token with the wrong issuer is rejected', badIssuer.status === 401, `status ${badIssuer.status}`);
+
+    const unknownUser = await mintToken(new ObjectId().toString());
+    const ghost = await api('GET', '/api/users/me', { token: unknownUser });
+    check('token for a deleted user is rejected', ghost.status === 401, `status ${ghost.status}`);
+
+    const ok = await api('GET', '/api/users/me', { token: buyerToken });
+    check('valid token returns the profile', ok.status === 200 && ok.body.data.email === 'buyer@test.local',
+      JSON.stringify(ok.body).slice(0, 100));
+    check('role comes from the database, not the token', ok.status === 200 && ok.body.data.role === 'user');
+  }
+
+  // -------------------------------------------------------------- users
+  section('Users');
+  {
+    const update = await api('PATCH', '/api/users/me', {
+      token: buyerToken,
+      body: { name: 'Buyer Updated', phone: '01700000000', role: 'admin', sellerStatus: 'approved' },
+    });
+    check('profile update succeeds', update.status === 200, `status ${update.status}`);
+    check('role cannot be escalated through the profile route',
+      update.status === 200 && update.body.data.role === 'user',
+      `role became ${update.status === 200 ? update.body.data.role : 'n/a'}`);
+    check('sellerStatus cannot be self-assigned',
+      update.status === 200 && update.body.data.sellerStatus === 'not_applicable');
+
+    const asNonAdmin = await api('GET', '/api/users', { token: buyerToken });
+    check('non-admin cannot list users', asNonAdmin.status === 403, `status ${asNonAdmin.status}`);
+
+    const asAdmin = await api('GET', '/api/users', { token: adminToken });
+    check('admin can list users with pagination',
+      asAdmin.status === 200 && Array.isArray(asAdmin.body.data) && asAdmin.body.pagination.total === 5,
+      `total ${asAdmin.status === 200 ? asAdmin.body.pagination.total : 'n/a'}`);
+
+    const selfRole = await api('PATCH', `/api/users/${adminId.toString()}/role`, {
+      token: adminToken, body: { role: 'user' },
+    });
+    check('admin cannot change their own role', selfRole.status === 403, `status ${selfRole.status}`);
+
+    const badRole = await api('PATCH', `/api/users/${plainUserId.toString()}/role`, {
+      token: adminToken, body: { role: 'superuser' },
+    });
+    check('invalid role value is rejected', badRole.status === 400, `status ${badRole.status}`);
+
+    const badId = await api('GET', '/api/users/not-an-object-id', { token: adminToken });
+    check('malformed ObjectId returns 400 not 500', badId.status === 400, `status ${badId.status}`);
+
+    // Suspension blocks access.
+    await api('PATCH', `/api/users/${plainUserId.toString()}/status`, {
+      token: adminToken, body: { accountStatus: 'suspended' },
+    });
+    const suspended = await api('GET', '/api/users/me', { token: plainUserToken });
+    check('suspended account is blocked with 403', suspended.status === 403, `status ${suspended.status}`);
+    await api('PATCH', `/api/users/${plainUserId.toString()}/status`, {
+      token: adminToken, body: { accountStatus: 'active' },
+    });
+  }
+
+  // --------------------------------------------------------- categories
+  section('Categories');
+  let categoryId;
+  {
+    const asSeller = await api('POST', '/api/categories', {
+      token: sellerToken, body: { name: 'Electronics' },
+    });
+    check('non-admin cannot create a category', asSeller.status === 403, `status ${asSeller.status}`);
+
+    const created = await api('POST', '/api/categories', {
+      token: adminToken, body: { name: 'Electronics', description: 'Phones, laptops and gadgets' },
+    });
+    check('admin creates a category', created.status === 201, `status ${created.status}`);
+    categoryId = created.status === 201 ? created.body.data._id : null;
+    check('slug is generated from the name', created.status === 201 && created.body.data.slug === 'electronics');
+
+    const duplicate = await api('POST', '/api/categories', {
+      token: adminToken, body: { name: 'Electronics' },
+    });
+    check('duplicate category name returns 409', duplicate.status === 409, `status ${duplicate.status}`);
+
+    const noName = await api('POST', '/api/categories', { token: adminToken, body: {} });
+    check('missing name returns 400', noName.status === 400, `status ${noName.status}`);
+
+    const publicList = await api('GET', '/api/categories');
+    check('categories are publicly readable', publicList.status === 200 && publicList.body.data.length === 1);
+
+    const single = await api('GET', `/api/categories/${categoryId}`);
+    check('single category is publicly readable', single.status === 200 && single.body.data.name === 'Electronics');
+  }
+
+  // ----------------------------------------------------------- listings
+  section('Listings');
+  let listingId;
+  {
+    const asBuyer = await api('POST', '/api/listings', {
+      token: buyerToken,
+      body: { title: 'Nope', description: 'Should not work', price: 100, categoryId, location: 'Dhaka' },
+    });
+    check('a plain user cannot create a listing', asBuyer.status === 403, `status ${asBuyer.status}`);
+
+    const created = await api('POST', '/api/listings', {
+      token: sellerToken,
+      body: {
+        title: 'Used iPhone 13',
+        description: 'Good condition iPhone 13, 128GB, with charger and box.',
+        price: 55000,
+        quantity: 2,
+        categoryId,
+        condition: 'used',
+        location: 'Dhaka',
+        images: ['https://example.com/iphone.jpg'],
+      },
+    });
+    check('approved seller creates a listing', created.status === 201, JSON.stringify(created.body).slice(0, 120));
+    listingId = created.status === 201 ? created.body.data._id : null;
+    check('new listing starts as pending moderation',
+      created.status === 201 && created.body.data.moderationStatus === 'pending');
+
+    const badPrice = await api('POST', '/api/listings', {
+      token: sellerToken,
+      body: { title: 'Bad price', description: 'A description long enough', price: -5, categoryId, location: 'Dhaka' },
+    });
+    check('negative price is rejected', badPrice.status === 400, `status ${badPrice.status}`);
+
+    const badCategory = await api('POST', '/api/listings', {
+      token: sellerToken,
+      body: { title: 'Bad category', description: 'A description long enough', price: 100, categoryId: new ObjectId().toString(), location: 'Dhaka' },
+    });
+    check('unknown category is rejected', badCategory.status === 400, `status ${badCategory.status}`);
+
+    const beforeApproval = await api('GET', '/api/listings');
+    check('pending listing is NOT in the public feed',
+      beforeApproval.status === 200 && beforeApproval.body.data.length === 0,
+      `found ${beforeApproval.status === 200 ? beforeApproval.body.data.length : 'n/a'}`);
+
+    const anonymousDetail = await api('GET', `/api/listings/${listingId}`);
+    check('pending listing detail is hidden from the public', anonymousDetail.status === 404,
+      `status ${anonymousDetail.status}`);
+
+    const ownerDetail = await api('GET', `/api/listings/${listingId}`, { token: sellerToken });
+    check('owner can still see their pending listing', ownerDetail.status === 200, `status ${ownerDetail.status}`);
+
+    const sellerModerate = await api('PATCH', `/api/listings/${listingId}/moderate`, {
+      token: sellerToken, body: { moderationStatus: 'approved' },
+    });
+    check('seller cannot moderate their own listing', sellerModerate.status === 403, `status ${sellerModerate.status}`);
+
+    const approved = await api('PATCH', `/api/listings/${listingId}/moderate`, {
+      token: adminToken, body: { moderationStatus: 'approved' },
+    });
+    check('admin approves the listing', approved.status === 200, `status ${approved.status}`);
+
+    const afterApproval = await api('GET', '/api/listings');
+    check('approved listing appears in the public feed',
+      afterApproval.status === 200 && afterApproval.body.data.length === 1);
+    check('public feed includes category and seller summaries',
+      afterApproval.status === 200 && afterApproval.body.data[0].category &&
+      afterApproval.body.data[0].seller && afterApproval.body.data[0].seller.name === 'Seller');
+    check('public feed does not leak seller email',
+      afterApproval.status === 200 && afterApproval.body.data[0].seller.email === undefined);
+
+    const search = await api('GET', '/api/listings?search=iphone');
+    check('keyword search finds the listing', search.status === 200 && search.body.data.length === 1);
+
+    const noMatch = await api('GET', '/api/listings?search=refrigerator');
+    check('keyword search excludes non-matches', noMatch.status === 200 && noMatch.body.data.length === 0);
+
+    const priceFilter = await api('GET', '/api/listings?minPrice=60000');
+    check('price filter excludes cheaper listings', priceFilter.status === 200 && priceFilter.body.data.length === 0);
+
+    const categoryFilter = await api('GET', `/api/listings?category=${categoryId}`);
+    check('category filter works', categoryFilter.status === 200 && categoryFilter.body.data.length === 1);
+
+    const sorted = await api('GET', '/api/listings?sort=price_asc');
+    check('valid sort is accepted', sorted.status === 200, `status ${sorted.status}`);
+
+    const badSort = await api('GET', '/api/listings?sort=; drop database');
+    check('invalid sort value is rejected', badSort.status === 400, `status ${badSort.status}`);
+
+    const paginated = await api('GET', '/api/listings?page=1&limit=1');
+    check('pagination metadata is returned',
+      paginated.status === 200 && paginated.body.pagination.page === 1 && paginated.body.pagination.limit === 1);
+
+    const foreignEdit = await api('PATCH', `/api/listings/${listingId}`, {
+      token: otherSellerToken, body: { price: 1 },
+    });
+    check('another seller cannot edit the listing', foreignEdit.status === 403, `status ${foreignEdit.status}`);
+
+    const contentEdit = await api('PATCH', `/api/listings/${listingId}`, {
+      token: sellerToken, body: { title: 'Used iPhone 13 Pro' },
+    });
+    check('editing the title re-queues moderation',
+      contentEdit.status === 200 && contentEdit.body.data.moderationStatus === 'pending',
+      `moderationStatus ${contentEdit.status === 200 ? contentEdit.body.data.moderationStatus : 'n/a'}`);
+
+    await api('PATCH', `/api/listings/${listingId}/moderate`, {
+      token: adminToken, body: { moderationStatus: 'approved' },
+    });
+
+    const myListings = await api('GET', '/api/listings/my/listings', { token: sellerToken });
+    check('seller sees their own listings', myListings.status === 200 && myListings.body.data.length === 1);
+
+    const adminAll = await api('GET', '/api/listings/admin/all', { token: adminToken });
+    check('admin sees all listings', adminAll.status === 200 && adminAll.body.pagination.total === 1);
+
+    const adminAllAsSeller = await api('GET', '/api/listings/admin/all', { token: sellerToken });
+    check('seller cannot use the admin listing route', adminAllAsSeller.status === 403, `status ${adminAllAsSeller.status}`);
+  }
+
+  // -------------------------------------------------- seller applications
+  section('Seller applications');
+  {
+    const submitted = await api('POST', '/api/seller-applications', {
+      token: plainUserToken,
+      body: { shopName: 'Plain Shop', description: 'I would like to sell handmade crafts.', phone: '01800000000', address: 'Mirpur, Dhaka' },
+    });
+    check('user submits a seller application', submitted.status === 201, JSON.stringify(submitted.body).slice(0, 120));
+    const applicationId = submitted.status === 201 ? submitted.body.data._id : null;
+
+    const duplicate = await api('POST', '/api/seller-applications', {
+      token: plainUserToken,
+      body: { shopName: 'Plain Shop 2', description: 'Another application attempt here.', phone: '01800000000', address: 'Mirpur, Dhaka' },
+    });
+    check('duplicate pending application returns 409', duplicate.status === 409, `status ${duplicate.status}`);
+
+    const statusAfterSubmit = await api('GET', '/api/seller-applications/me/status', { token: plainUserToken });
+    check('status shows pending and canSell false',
+      statusAfterSubmit.status === 200 && statusAfterSubmit.body.data.applicationStatus === 'pending' &&
+      statusAfterSubmit.body.data.canSell === false);
+
+    const cannotSellYet = await api('POST', '/api/listings', {
+      token: plainUserToken,
+      body: { title: 'Too early', description: 'Pending seller should not post', price: 100, categoryId, location: 'Dhaka' },
+    });
+    check('pending applicant still cannot create listings', cannotSellYet.status === 403, `status ${cannotSellYet.status}`);
+
+    const listAsUser = await api('GET', '/api/seller-applications', { token: plainUserToken });
+    check('non-admin cannot list applications', listAsUser.status === 403, `status ${listAsUser.status}`);
+
+    const listAsAdmin = await api('GET', '/api/seller-applications', { token: adminToken });
+    check('admin lists applications with applicant details',
+      listAsAdmin.status === 200 && listAsAdmin.body.data[0].applicant &&
+      listAsAdmin.body.data[0].applicant.name === 'Plain User');
+
+    const approved = await api('PATCH', `/api/seller-applications/${applicationId}/approve`, {
+      token: adminToken, body: { adminNote: 'Welcome aboard' },
+    });
+    check('admin approves the application', approved.status === 200, `status ${approved.status}`);
+
+    const afterApproval = await api('GET', '/api/users/me', { token: plainUserToken });
+    check('approval promotes the canonical user record',
+      afterApproval.status === 200 && afterApproval.body.data.role === 'seller' &&
+      afterApproval.body.data.sellerStatus === 'approved',
+      `role ${afterApproval.status === 200 ? afterApproval.body.data.role : 'n/a'}`);
+
+    const canSellNow = await api('POST', '/api/listings', {
+      token: plainUserToken,
+      body: { title: 'Handmade basket', description: 'A nicely woven handmade basket.', price: 800, categoryId, location: 'Dhaka' },
+    });
+    check('newly approved seller can create listings', canSellNow.status === 201, `status ${canSellNow.status}`);
+
+    const reApprove = await api('PATCH', `/api/seller-applications/${applicationId}/approve`, {
+      token: adminToken, body: {},
+    });
+    check('an already-approved application cannot be reviewed again', reApprove.status === 400, `status ${reApprove.status}`);
+  }
+
+  // ------------------------------------------------------------- orders
+  section('Orders');
+  let orderId;
+  {
+    const selfBuy = await api('POST', '/api/orders', {
+      token: sellerToken,
+      body: { listingId, quantity: 1, shippingAddress: { fullName: 'Seller', phone: '01700000000', addressLine: 'Road 1, Dhanmondi', city: 'Dhaka' } },
+    });
+    check('seller cannot buy their own listing', selfBuy.status === 400, `status ${selfBuy.status}`);
+
+    const noShipping = await api('POST', '/api/orders', { token: buyerToken, body: { listingId, quantity: 1 } });
+    check('missing shipping address is rejected', noShipping.status === 400, `status ${noShipping.status}`);
+
+    const tooMany = await api('POST', '/api/orders', {
+      token: buyerToken,
+      body: { listingId, quantity: 99, shippingAddress: { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' } },
+    });
+    check('ordering more than the stock is rejected', tooMany.status === 400, `status ${tooMany.status}`);
+
+    // The body carries bogus prices; the backend must ignore them.
+    const created = await api('POST', '/api/orders', {
+      token: buyerToken,
+      body: {
+        listingId,
+        quantity: 2,
+        price: 1,
+        unitPrice: 1,
+        totalAmount: 1,
+        shippingAddress: { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' },
+      },
+    });
+    check('buyer creates an order', created.status === 201, JSON.stringify(created.body).slice(0, 120));
+    orderId = created.status === 201 ? created.body.data._id : null;
+    check('unit price is taken from the listing, not the request',
+      created.status === 201 && created.body.data.unitPrice === 55000,
+      `unitPrice ${created.status === 201 ? created.body.data.unitPrice : 'n/a'}`);
+    check('total is computed server-side (55000 x 2)',
+      created.status === 201 && created.body.data.totalAmount === 110000,
+      `total ${created.status === 201 ? created.body.data.totalAmount : 'n/a'}`);
+    check('order starts pending_payment and unpaid',
+      created.status === 201 && created.body.data.status === 'pending_payment' &&
+      created.body.data.paymentStatus === 'unpaid');
+
+    const asStranger = await api('GET', `/api/orders/${orderId}`, { token: otherSellerToken });
+    check('unrelated user cannot read the order', asStranger.status === 403, `status ${asStranger.status}`);
+
+    const asBuyer = await api('GET', `/api/orders/${orderId}`, { token: buyerToken });
+    check('buyer can read their own order', asBuyer.status === 200, `status ${asBuyer.status}`);
+
+    const asSeller = await api('GET', `/api/orders/${orderId}`, { token: sellerToken });
+    check("seller can read an order for their own listing", asSeller.status === 200, `status ${asSeller.status}`);
+
+    const myOrders = await api('GET', '/api/orders/my', { token: buyerToken });
+    check('buyer order history works', myOrders.status === 200 && myOrders.body.data.length === 1);
+
+    const sellerOrders = await api('GET', '/api/orders/seller', { token: sellerToken });
+    check('seller order list works', sellerOrders.status === 200 && sellerOrders.body.data.length === 1);
+
+    const illegalJump = await api('PATCH', `/api/orders/${orderId}/status`, {
+      token: sellerToken, body: { status: 'completed' },
+    });
+    check('seller cannot jump an unpaid order to completed', illegalJump.status === 400, `status ${illegalJump.status}`);
+
+    const strangerUpdate = await api('PATCH', `/api/orders/${orderId}/status`, {
+      token: otherSellerToken, body: { status: 'cancelled' },
+    });
+    check('unrelated user cannot change order status', strangerUpdate.status === 403, `status ${strangerUpdate.status}`);
+
+    const adminAll = await api('GET', '/api/orders/admin/all', { token: adminToken });
+    check('admin sees all orders', adminAll.status === 200 && adminAll.body.pagination.total === 1);
+  }
+
+  // ----------------------------------------------------------- payments
+  section('Payments (Stripe test mode)');
+  let sessionId;
+  {
+    const foreignCheckout = await api('POST', '/api/payments/checkout-session', {
+      token: otherSellerToken, body: { orderId },
+    });
+    check('cannot pay for someone else\'s order', foreignCheckout.status === 403, `status ${foreignCheckout.status}`);
+
+    const session = await api('POST', '/api/payments/checkout-session', {
+      token: buyerToken, body: { orderId },
+    });
+    if (session.status === 503) {
+      check('SKIPPED: Stripe not configured', true, 'STRIPE_SECRET_KEY missing');
+    } else {
+      check('checkout session is created', session.status === 201, JSON.stringify(session.body).slice(0, 150));
+      sessionId = session.status === 201 ? session.body.data.sessionId : null;
+      check('session returns a Stripe checkout URL',
+        session.status === 201 && String(session.body.data.url).startsWith('https://checkout.stripe.com'),
+        String(session.status === 201 ? session.body.data.url : '').slice(0, 60));
+      check('session amount matches the server-side total',
+        session.status === 201 && session.body.data.amount === 110000);
+
+      const verifyUnpaid = await api('POST', '/api/payments/verify', {
+        token: buyerToken, body: { sessionId },
+      });
+      check('verifying an unpaid session is refused with 402', verifyUnpaid.status === 402,
+        `status ${verifyUnpaid.status}`);
+
+      const verifyAsStranger = await api('POST', '/api/payments/verify', {
+        token: otherSellerToken, body: { sessionId },
+      });
+      check('cannot verify someone else\'s payment', verifyAsStranger.status === 403,
+        `status ${verifyAsStranger.status}`);
+
+      const unknownSession = await api('POST', '/api/payments/verify', {
+        token: buyerToken, body: { sessionId: 'cs_test_does_not_exist' },
+      });
+      check('unknown session id returns 404', unknownSession.status === 404, `status ${unknownSession.status}`);
+
+      const paymentRecord = await api('GET', `/api/payments/order/${orderId}`, { token: buyerToken });
+      check('buyer can read the payment record for their order', paymentRecord.status === 200,
+        `status ${paymentRecord.status}`);
+    }
+  }
+
+  // ------------------------------------------------------------ reviews
+  section('Reviews');
+  {
+    const tooEarly = await api('POST', '/api/reviews', {
+      token: buyerToken, body: { orderId, rating: 5, comment: 'Great seller, fast delivery!' },
+    });
+    check('cannot review an order that is not paid', tooEarly.status === 400, `status ${tooEarly.status}`);
+
+    // Walk the order to completed so a legitimate review becomes possible.
+    await testDb.collection('orders').updateOne(
+      { _id: new ObjectId(orderId) },
+      { $set: { status: 'completed', paymentStatus: 'paid' } },
+    );
+
+    const strangerReview = await api('POST', '/api/reviews', {
+      token: otherSellerToken, body: { orderId, rating: 1, comment: 'I never bought this item.' },
+    });
+    check('a non-buyer cannot review the order', strangerReview.status === 403, `status ${strangerReview.status}`);
+
+    const badRating = await api('POST', '/api/reviews', {
+      token: buyerToken, body: { orderId, rating: 9, comment: 'Rating out of range' },
+    });
+    check('rating above 5 is rejected', badRating.status === 400, `status ${badRating.status}`);
+
+    const review = await api('POST', '/api/reviews', {
+      token: buyerToken, body: { orderId, rating: 5, comment: 'Great seller, fast delivery!' },
+    });
+    check('buyer reviews a completed purchase', review.status === 201, JSON.stringify(review.body).slice(0, 120));
+    const reviewId = review.status === 201 ? review.body.data._id : null;
+
+    const duplicate = await api('POST', '/api/reviews', {
+      token: buyerToken, body: { orderId, rating: 4, comment: 'Trying to review twice' },
+    });
+    check('duplicate review for the same order returns 409', duplicate.status === 409, `status ${duplicate.status}`);
+
+    const listingReviews = await api('GET', `/api/reviews/listing/${listingId}`);
+    check('listing reviews are public with a rating summary',
+      listingReviews.status === 200 && listingReviews.body.data.length === 1 &&
+      listingReviews.body.summary.averageRating === 5,
+      JSON.stringify(listingReviews.body.summary || {}));
+
+    const sellerReviews = await api('GET', `/api/reviews/seller/${sellerId.toString()}`);
+    check('seller reviews are public', sellerReviews.status === 200 && sellerReviews.body.data.length === 1);
+
+    const hide = await api('PATCH', `/api/reviews/${reviewId}/moderate`, {
+      token: adminToken, body: { status: 'hidden' },
+    });
+    check('admin hides a review', hide.status === 200 && hide.body.data.status === 'hidden');
+
+    const afterHide = await api('GET', `/api/reviews/listing/${listingId}`);
+    check('hidden review disappears from the public list',
+      afterHide.status === 200 && afterHide.body.data.length === 0);
+
+    const strangerDelete = await api('DELETE', `/api/reviews/${reviewId}`, { token: otherSellerToken });
+    check('another user cannot delete the review', strangerDelete.status === 403, `status ${strangerDelete.status}`);
+
+    const ownDelete = await api('DELETE', `/api/reviews/${reviewId}`, { token: buyerToken });
+    check('reviewer can delete their own review', ownDelete.status === 200, `status ${ownDelete.status}`);
+  }
+
+  // ---------------------------------------------------------- assistant
+  section('Assistant');
+  {
+    const status = await api('GET', '/api/assistant/status');
+    check('assistant status endpoint responds', status.status === 200, `status ${status.status}`);
+
+    const chat = await api('POST', '/api/assistant/chat', { body: { message: 'Do you have any iPhones for sale?' } });
+    if (status.body && status.body.data && status.body.data.available === false) {
+      check('assistant reports 503 when GEMINI_API_KEY is absent', chat.status === 503, `status ${chat.status}`);
+    } else {
+      check('assistant answers a marketplace question', chat.status === 200, JSON.stringify(chat.body).slice(0, 200));
+      check('answer is grounded in real listings',
+        chat.status === 200 && Array.isArray(chat.body.data.referencedListings));
+    }
+
+    const empty = await api('POST', '/api/assistant/chat', { body: { message: '' } });
+    check('empty assistant message is rejected', empty.status === 400, `status ${empty.status}`);
+  }
+
+  // ------------------------------------------------------------ cleanup
+  section('Cleanup');
+  await testDb.dropDatabase();
+  check('test database dropped', true);
+  await mongo.close();
+  jwksServer.close();
+
+  console.log(`\n---------------------------------------------`);
+  console.log(`  Passed: ${passed}   Failed: ${failed}`);
+  if (failed > 0) {
+    console.log(`\n  Failing checks:`);
+    for (const failure of failures) console.log(`   - ${failure}`);
+  }
+  console.log(`---------------------------------------------\n`);
+
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+main().catch((error) => {
+  console.error('\nTest run crashed:', error);
+  process.exit(1);
+});
