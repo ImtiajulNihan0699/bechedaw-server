@@ -112,6 +112,7 @@ async function main() {
   const buyerId = new ObjectId();
   const otherSellerId = new ObjectId();
   const plainUserId = new ObjectId();
+  const buyer2Id = new ObjectId();
 
   await testDb.collection('user').insertMany([
     { _id: adminId, name: 'Admin', email: 'admin@test.local', role: 'admin', sellerStatus: 'not_applicable', createdAt: new Date() },
@@ -119,6 +120,7 @@ async function main() {
     { _id: buyerId, name: 'Buyer', email: 'buyer@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
     { _id: otherSellerId, name: 'Other Seller', email: 'other@test.local', role: 'seller', sellerStatus: 'approved', createdAt: new Date() },
     { _id: plainUserId, name: 'Plain User', email: 'plain@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
+    { _id: buyer2Id, name: 'Second Buyer', email: 'buyer2@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
   ]);
 
   const adminToken = await mintToken(adminId.toString());
@@ -126,7 +128,8 @@ async function main() {
   const buyerToken = await mintToken(buyerId.toString());
   const otherSellerToken = await mintToken(otherSellerId.toString());
   const plainUserToken = await mintToken(plainUserId.toString());
-  check('seeded 5 test users and minted tokens', true);
+  const buyer2Token = await mintToken(buyer2Id.toString());
+  check('seeded 6 test users and minted tokens', true);
 
   // Start the real server.
   await import('../src/index.js');
@@ -212,7 +215,7 @@ async function main() {
 
     const asAdmin = await api('GET', '/api/users', { token: adminToken });
     check('admin can list users with pagination',
-      asAdmin.status === 200 && Array.isArray(asAdmin.body.data) && asAdmin.body.pagination.total === 5,
+      asAdmin.status === 200 && Array.isArray(asAdmin.body.data) && asAdmin.body.pagination.total === 6,
       `total ${asAdmin.status === 200 ? asAdmin.body.pagination.total : 'n/a'}`);
 
     const selfRole = await api('PATCH', `/api/users/${adminId.toString()}/role`, {
@@ -451,11 +454,32 @@ async function main() {
   section('Orders');
   let orderId;
   {
-    const selfBuy = await api('POST', '/api/orders', {
-      token: sellerToken,
-      body: { listingId, quantity: 1, shippingAddress: { fullName: 'Seller', phone: '01700000000', addressLine: 'Road 1, Dhanmondi', city: 'Dhaka' } },
+    const shipping = { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' };
+
+    // Task 1: purchasing is restricted to the 'user' role.
+    const sellerBuy = await api('POST', '/api/orders', {
+      token: sellerToken, body: { listingId, quantity: 1, shippingAddress: shipping },
     });
-    check('seller cannot buy their own listing', selfBuy.status === 400, `status ${selfBuy.status}`);
+    check('seller cannot create a purchase order', sellerBuy.status === 403, `status ${sellerBuy.status}`);
+    check('seller purchase refusal explains why',
+      sellerBuy.status === 403 && /Seller accounts cannot purchase/.test(sellerBuy.body.message || ''),
+      JSON.stringify(sellerBuy.body).slice(0, 100));
+
+    const adminBuy = await api('POST', '/api/orders', {
+      token: adminToken, body: { listingId, quantity: 1, shippingAddress: shipping },
+    });
+    check('admin cannot create a purchase order', adminBuy.status === 403, `status ${adminBuy.status}`);
+    check('admin purchase refusal explains why',
+      adminBuy.status === 403 && /Admin accounts cannot purchase/.test(adminBuy.body.message || ''),
+      JSON.stringify(adminBuy.body).slice(0, 100));
+
+    // Admins and sellers keep their management permissions.
+    const adminStillManages = await api('GET', '/api/orders/admin/all', { token: adminToken });
+    check('admin can still manage orders after the purchase block', adminStillManages.status === 200,
+      `status ${adminStillManages.status}`);
+    const sellerStillManages = await api('GET', '/api/listings/my/listings', { token: sellerToken });
+    check('seller can still manage listings after the purchase block', sellerStillManages.status === 200,
+      `status ${sellerStillManages.status}`);
 
     const noShipping = await api('POST', '/api/orders', { token: buyerToken, body: { listingId, quantity: 1 } });
     check('missing shipping address is rejected', noShipping.status === 400, `status ${noShipping.status}`);
@@ -523,8 +547,20 @@ async function main() {
   section('Payments (Stripe test mode)');
   let sessionId;
   {
+    // Task 1: neither role may start a checkout.
+    const sellerCheckout = await api('POST', '/api/payments/checkout-session', {
+      token: sellerToken, body: { orderId },
+    });
+    check('seller cannot initiate Stripe checkout', sellerCheckout.status === 403, `status ${sellerCheckout.status}`);
+
+    const adminCheckout = await api('POST', '/api/payments/checkout-session', {
+      token: adminToken, body: { orderId },
+    });
+    check('admin cannot initiate Stripe checkout', adminCheckout.status === 403, `status ${adminCheckout.status}`);
+
+    // A different buyer still must not pay for this order.
     const foreignCheckout = await api('POST', '/api/payments/checkout-session', {
-      token: otherSellerToken, body: { orderId },
+      token: buyer2Token, body: { orderId },
     });
     check('cannot pay for someone else\'s order', foreignCheckout.status === 403, `status ${foreignCheckout.status}`);
 
@@ -541,6 +577,20 @@ async function main() {
         String(session.status === 201 ? session.body.data.url : '').slice(0, 60));
       check('session amount matches the server-side total',
         session.status === 201 && session.body.data.amount === 110000);
+
+      // Task 2: read the session back from Stripe and confirm the email it holds.
+      if (sessionId) {
+        const stripeResponse = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
+          headers: { Authorization: `Bearer ${process.env.STRIPE_SECRET_KEY}` },
+        });
+        const stripeSession = await stripeResponse.json();
+        check('Stripe Checkout receives the authenticated buyer\'s email',
+          stripeSession.customer_email === 'buyer@test.local',
+          `customer_email was ${JSON.stringify(stripeSession.customer_email)}`);
+        check('currency and amount on the Stripe session match the order',
+          stripeSession.currency === 'bdt' && stripeSession.amount_total === 11000000,
+          `${stripeSession.currency} / ${stripeSession.amount_total}`);
+      }
 
       const verifyUnpaid = await api('POST', '/api/payments/verify', {
         token: buyerToken, body: { sessionId },
@@ -563,6 +613,131 @@ async function main() {
       check('buyer can read the payment record for their order', paymentRecord.status === 200,
         `status ${paymentRecord.status}`);
     }
+  }
+
+  // ------------------------------------------- stock, availability, visibility
+  section('Stock availability and public visibility');
+  let stockListingId;
+  {
+    const created = await api('POST', '/api/listings', {
+      token: sellerToken,
+      body: {
+        title: 'Vintage Camera',
+        description: 'A working vintage film camera in very good condition.',
+        price: 9000,
+        quantity: 1,
+        categoryId,
+        condition: 'used',
+        location: 'Chattogram',
+      },
+    });
+    stockListingId = created.status === 201 ? created.body.data._id : null;
+    await api('PATCH', `/api/listings/${stockListingId}/moderate`, {
+      token: adminToken, body: { moderationStatus: 'approved' },
+    });
+
+    const inStock = await api('GET', '/api/listings?search=Vintage Camera');
+    check('in-stock approved listing is browsable',
+      inStock.status === 200 && inStock.body.data.length === 1,
+      `found ${inStock.status === 200 ? inStock.body.data.length : 'n/a'}`);
+    check('in-stock listing reports availability in_stock',
+      inStock.status === 200 && inStock.body.data[0].inStock === true &&
+      inStock.body.data[0].availability === 'in_stock',
+      JSON.stringify(inStock.status === 200 ? inStock.body.data[0].availability : null));
+
+    // Task 4: drop stock to zero.
+    const soldOut = await api('PATCH', `/api/listings/${stockListingId}`, {
+      token: sellerToken, body: { quantity: 0 },
+    });
+    check('seller can set quantity to zero', soldOut.status === 200, `status ${soldOut.status}`);
+    check('quantity zero does NOT change moderation status',
+      soldOut.status === 200 && soldOut.body.data.moderationStatus === 'approved',
+      `moderationStatus ${soldOut.status === 200 ? soldOut.body.data.moderationStatus : 'n/a'}`);
+    check('quantity zero is reported as sold_out',
+      soldOut.status === 200 && soldOut.body.data.inStock === false &&
+      soldOut.body.data.availability === 'sold_out');
+
+    const browseWhenSoldOut = await api('GET', '/api/listings?search=Vintage Camera');
+    check('approved quantity-zero listing STILL appears in public browse',
+      browseWhenSoldOut.status === 200 && browseWhenSoldOut.body.data.length === 1,
+      `found ${browseWhenSoldOut.status === 200 ? browseWhenSoldOut.body.data.length : 'n/a'}`);
+    check('sold-out listing carries availability info for the frontend',
+      browseWhenSoldOut.status === 200 && browseWhenSoldOut.body.data[0].availability === 'sold_out' &&
+      browseWhenSoldOut.body.data[0].quantity === 0);
+
+    const detailWhenSoldOut = await api('GET', `/api/listings/${stockListingId}`);
+    check('sold-out listing detail is still publicly readable', detailWhenSoldOut.status === 200,
+      `status ${detailWhenSoldOut.status}`);
+
+    const buySoldOut = await api('POST', '/api/orders', {
+      token: buyerToken,
+      body: { listingId: stockListingId, quantity: 1, shippingAddress: { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' } },
+    });
+    check('a sold-out listing cannot be purchased', buySoldOut.status === 400, `status ${buySoldOut.status}`);
+    check('sold-out purchase error says sold out',
+      buySoldOut.status === 400 && /sold out/i.test(buySoldOut.body.message || ''),
+      JSON.stringify(buySoldOut.body).slice(0, 90));
+
+    // The ?inStock=true filter still lets a frontend hide sold-out cards.
+    const inStockOnly = await api('GET', '/api/listings?search=Vintage Camera&inStock=true');
+    check('inStock=true filter excludes sold-out listings',
+      inStockOnly.status === 200 && inStockOnly.body.data.length === 0);
+
+    // Task 6: restock.
+    const restocked = await api('PATCH', `/api/listings/${stockListingId}`, {
+      token: sellerToken, body: { quantity: 3 },
+    });
+    check('seller can increase quantity from zero', restocked.status === 200, `status ${restocked.status}`);
+    check('restocking keeps the listing approved, no re-approval needed',
+      restocked.status === 200 && restocked.body.data.moderationStatus === 'approved',
+      `moderationStatus ${restocked.status === 200 ? restocked.body.data.moderationStatus : 'n/a'}`);
+    check('restocking restores availability',
+      restocked.status === 200 && restocked.body.data.inStock === true &&
+      restocked.body.data.availability === 'in_stock');
+
+    const browseAfterRestock = await api('GET', '/api/listings?search=Vintage Camera&inStock=true');
+    check('restocked listing reappears in in-stock browse results',
+      browseAfterRestock.status === 200 && browseAfterRestock.body.data.length === 1);
+
+    const buyAfterRestock = await api('POST', '/api/orders', {
+      token: buyerToken,
+      body: { listingId: stockListingId, quantity: 1, shippingAddress: { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' } },
+    });
+    check('restocked listing is purchasable again', buyAfterRestock.status === 201,
+      `status ${buyAfterRestock.status}`);
+
+    // Task 12: a listing left at zero stock by a purchase stays approved and visible.
+    await testDb.collection('listings').updateOne(
+      { _id: new ObjectId(stockListingId) },
+      { $set: { quantity: 0 } },
+    );
+    const afterDeduction = await api('GET', `/api/listings/${stockListingId}`);
+    check('stock reaching zero leaves moderation approved and the listing visible',
+      afterDeduction.status === 200 && afterDeduction.body.data.moderationStatus === 'approved' &&
+      afterDeduction.body.data.availability === 'sold_out',
+      `status ${afterDeduction.status}`);
+
+    // Pending and rejected listings must stay hidden regardless of stock.
+    const pending = await api('POST', '/api/listings', {
+      token: sellerToken,
+      body: { title: 'Pending Tripod', description: 'A tripod awaiting moderation review.', price: 1500, quantity: 5, categoryId, location: 'Dhaka' },
+    });
+    const pendingBrowse = await api('GET', '/api/listings?search=Pending Tripod');
+    check('pending listing stays hidden from public browse',
+      pendingBrowse.status === 200 && pendingBrowse.body.data.length === 0,
+      `found ${pendingBrowse.status === 200 ? pendingBrowse.body.data.length : 'n/a'}`);
+
+    await api('PATCH', `/api/listings/${pending.body.data._id}/moderate`, {
+      token: adminToken, body: { moderationStatus: 'rejected', moderationNote: 'Not allowed' },
+    });
+    const rejectedBrowse = await api('GET', '/api/listings?search=Pending Tripod');
+    check('rejected listing stays hidden from public browse',
+      rejectedBrowse.status === 200 && rejectedBrowse.body.data.length === 0,
+      `found ${rejectedBrowse.status === 200 ? rejectedBrowse.body.data.length : 'n/a'}`);
+
+    const rejectedDetail = await api('GET', `/api/listings/${pending.body.data._id}`);
+    check('rejected listing detail is hidden from the public', rejectedDetail.status === 404,
+      `status ${rejectedDetail.status}`);
   }
 
   // ------------------------------------------------------------ reviews
@@ -606,6 +781,56 @@ async function main() {
       listingReviews.body.summary.averageRating === 5,
       JSON.stringify(listingReviews.body.summary || {}));
 
+    // Task 3: a review card can be rendered without extra lookups.
+    const reviewRow = listingReviews.status === 200 ? listingReviews.body.data[0] : {};
+    check('review response includes the product name',
+      Boolean(reviewRow.listing) && reviewRow.listing.title === 'Used iPhone 13 Pro',
+      JSON.stringify(reviewRow.listing || null));
+    check('review response includes the seller name',
+      Boolean(reviewRow.seller) && reviewRow.seller.name === 'Seller',
+      JSON.stringify(reviewRow.seller || null));
+    check('review response includes rating and comment',
+      reviewRow.rating === 5 && reviewRow.comment === 'Great seller, fast delivery!');
+    check('review response includes the reviewer name',
+      Boolean(reviewRow.reviewer) && reviewRow.reviewer.name === 'Buyer Updated',
+      JSON.stringify(reviewRow.reviewer || null));
+    check('review response does NOT include listing images',
+      reviewRow.listing !== undefined && reviewRow.listing.images === undefined);
+
+    const myReviews = await api('GET', '/api/reviews/my', { token: buyerToken });
+    check('own reviews also carry product and seller names',
+      myReviews.status === 200 && myReviews.body.data.length === 1 &&
+      myReviews.body.data[0].listing && myReviews.body.data[0].seller &&
+      myReviews.body.data[0].seller.name === 'Seller',
+      JSON.stringify(myReviews.status === 200 ? myReviews.body.data[0].seller : null));
+
+    // Task 5: listing cards carry the rating summary, with no per-card request.
+    const cards = await api('GET', '/api/listings?search=iPhone');
+    check('public listing card includes a review summary',
+      cards.status === 200 && cards.body.data[0].reviewSummary &&
+      cards.body.data[0].reviewSummary.averageRating === 5 &&
+      cards.body.data[0].reviewSummary.totalReviews === 1,
+      JSON.stringify(cards.status === 200 ? cards.body.data[0].reviewSummary : null));
+    check('listing card also carries availability',
+      cards.status === 200 && cards.body.data[0].availability === 'in_stock');
+
+    const cardsWithoutReviews = await api('GET', '/api/listings?search=Vintage Camera');
+    check('a listing with no reviews reports a zeroed summary',
+      cardsWithoutReviews.status === 200 &&
+      cardsWithoutReviews.body.data[0].reviewSummary.averageRating === 0 &&
+      cardsWithoutReviews.body.data[0].reviewSummary.totalReviews === 0,
+      JSON.stringify(cardsWithoutReviews.status === 200 ? cardsWithoutReviews.body.data[0].reviewSummary : null));
+
+    const summaryEndpoint = await api('GET', `/api/reviews/listing/${listingId}/summary`);
+    check('the standalone summary endpoint still works',
+      summaryEndpoint.status === 200 && summaryEndpoint.body.data.averageRating === 5 &&
+      summaryEndpoint.body.data.totalReviews === 1,
+      JSON.stringify(summaryEndpoint.body.data || null));
+
+    const sellerSummary = await api('GET', `/api/reviews/seller/${sellerId.toString()}/summary`);
+    check('seller rating summary counts the review',
+      sellerSummary.status === 200 && sellerSummary.body.data.totalReviews === 1);
+
     const sellerReviews = await api('GET', `/api/reviews/seller/${sellerId.toString()}`);
     check('seller reviews are public', sellerReviews.status === 200 && sellerReviews.body.data.length === 1);
 
@@ -617,6 +842,15 @@ async function main() {
     const afterHide = await api('GET', `/api/reviews/listing/${listingId}`);
     check('hidden review disappears from the public list',
       afterHide.status === 200 && afterHide.body.data.length === 0);
+    check('hidden review is excluded from the public rating summary',
+      afterHide.status === 200 && afterHide.body.summary.totalReviews === 0 &&
+      afterHide.body.summary.averageRating === 0,
+      JSON.stringify(afterHide.status === 200 ? afterHide.body.summary : null));
+
+    const cardsAfterHide = await api('GET', '/api/listings?search=iPhone');
+    check('hidden review is excluded from the listing card summary',
+      cardsAfterHide.status === 200 && cardsAfterHide.body.data[0].reviewSummary.totalReviews === 0,
+      JSON.stringify(cardsAfterHide.status === 200 ? cardsAfterHide.body.data[0].reviewSummary : null));
 
     const strangerDelete = await api('DELETE', `/api/reviews/${reviewId}`, { token: otherSellerToken });
     check('another user cannot delete the review', strangerDelete.status === 403, `status ${strangerDelete.status}`);
