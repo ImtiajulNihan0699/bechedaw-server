@@ -5,6 +5,7 @@ import routes from './routes/index.js';
 import { connectToMongoDB, closeMongoDB } from './config/db.js';
 import { createIndexes } from './config/indexes.js';
 import { env, checkEnv } from './config/env.js';
+import { warnIfNotTestMode } from './config/stripe.js';
 import { notFoundHandler, errorHandler } from './middleware/errorHandler.js';
 
 const app = express();
@@ -44,6 +45,7 @@ app.use(notFoundHandler);
 app.use(errorHandler);
 
 checkEnv();
+warnIfNotTestMode();
 await connectToMongoDB();
 await createIndexes();
 
