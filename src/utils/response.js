@@ -4,7 +4,7 @@ export function sendSuccess(res, statusCode, data, extra = {}) {
 }
 
 /** Success envelope for paginated list endpoints. */
-export function sendPaginated(res, items, { page, limit, total }) {
+export function sendPaginated(res, items, { page, limit, total }, extra = {}) {
   return res.status(200).json({
     success: true,
     data: items,
@@ -16,5 +16,6 @@ export function sendPaginated(res, items, { page, limit, total }) {
       hasNextPage: page * limit < total,
       hasPreviousPage: page > 1,
     },
+    ...extra,
   });
 }
