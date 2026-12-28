@@ -220,7 +220,7 @@ Base path: `/api`. "Auth" shows what each route requires.
 
 **Browse query params**
 
-`search`, `category` (id), `minPrice`, `maxPrice`, `condition`, `location`, `page`, `limit`,
+`search`, `category` (id), `minPrice`, `maxPrice`, `condition`, `location`, `inStock` (`true` hides sold-out), `page`, `limit`,
 `sort` = `newest` (default) · `oldest` · `price_asc` · `price_desc` · `title_asc`
 
 **Create / edit body**
@@ -240,6 +240,32 @@ Base path: `/api`. "Auth" shows what each route requires.
 
 A new listing starts `status: "active"`, `moderationStatus: "pending"` and is **not** publicly visible until an admin approves it. Editing `title`, `description` or `images` returns it to the moderation queue, so approved content cannot be swapped out afterwards.
 
+#### Availability vs moderation
+
+These are two independent things, and stock never affects visibility.
+
+| Field | Meaning | Who sets it |
+|---|---|---|
+| `moderationStatus` | `pending` / `approved` / `rejected` — whether an admin cleared it | admin |
+| `status` | `active` / `inactive` / `sold` — whether the seller is offering it | seller |
+| `quantity` | stock on hand | seller, and payment verification |
+
+Public browsing returns listings with `moderationStatus: "approved"` and `status` of `active` or `sold`. **Only `inactive`, which the seller chooses, hides a listing.** An approved listing with `quantity: 0` stays in the browse results and is simply labelled sold out; it is never un-approved, and no admin re-approval is needed when the seller restocks.
+
+Every listing response carries two derived fields for the frontend:
+
+```json
+{ "quantity": 0, "inStock": false, "availability": "sold_out" }
+```
+
+`availability` is `"in_stock"` when `quantity > 0`, otherwise `"sold_out"`. Raising `quantity` above zero makes the listing purchasable again immediately, and restores `status` to `active` if a previous build had left it at `sold`.
+
+Listing responses also embed a review summary so a page of cards needs no extra requests:
+
+```json
+{ "reviewSummary": { "averageRating": 4.5, "totalReviews": 12 } }
+```
+
 ### Seller applications — `/api/seller-applications`
 
 | Method | Path | Auth | Description |
@@ -258,7 +284,7 @@ One pending application per user (`409` otherwise). Rejection keeps buyer functi
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/` | user | Create an order |
+| POST | `/` | **buyer only** | Create an order |
 | GET | `/my` | user | Buyer history. `?status=` |
 | GET | `/seller` | approved seller | Orders for own listings |
 | GET | `/admin/all` | admin | Every order |
@@ -280,6 +306,8 @@ One pending application per user (`409` otherwise). Rejection keeps buyer functi
 
 Any price field in the body is **ignored**. `unitPrice` and `totalAmount` are computed from the listing record.
 
+**Purchasing is restricted to the `user` role.** Admin and seller accounts receive `403` from `POST /api/orders` and `POST /api/payments/checkout-session`, with a message naming the account type. This changes nothing else: admins keep every management route, and sellers keep their listing and order-management permissions.
+
 **Statuses:** `pending_payment` → `paid` → `processing` → `shipped` → `completed`, plus `cancelled`.
 
 | Actor | Allowed transitions |
@@ -292,7 +320,7 @@ Any price field in the body is **ignored**. `unitPrice` and `totalAmount` are co
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/checkout-session` | buyer | `{ orderId }` → `{ sessionId, url, orderId, amount, currency }` |
+| POST | `/checkout-session` | **buyer only** | `{ orderId }` → `{ sessionId, url, orderId, amount, currency }` |
 | POST | `/verify` | buyer | `{ sessionId }` → verified order and payment |
 | GET | `/my` | user | Own payment records |
 | GET | `/order/:orderId` | buyer / seller / admin | Payment for one order |
@@ -313,6 +341,20 @@ Any price field in the body is **ignored**. `unitPrice` and `totalAmount` are co
 | PATCH | `/:id/moderate` | admin | `{ "status": "visible" \| "hidden" }` |
 
 A review requires an order that belongs to the reviewer and is both **paid** and **completed**. One review per order.
+
+Every review response embeds the product name, the seller and the reviewer, read from the existing `listingId`, `sellerId` and `reviewerId` references — nothing is denormalised into the review document:
+
+```json
+{
+  "rating": 5,
+  "comment": "Great seller, fast delivery!",
+  "listing": { "_id": "...", "title": "Used iPhone 13" },
+  "seller":  { "_id": "...", "name": "Rahim", "shopName": "Rahim Electronics" },
+  "reviewer":{ "_id": "...", "name": "Karim", "image": "" }
+}
+```
+
+Listing images are deliberately excluded. A deleted listing or user resolves to `null` rather than breaking the response. Only `status: "visible"` reviews count toward any public rating summary, including the `reviewSummary` on listing cards.
 
 ### Assistant — `/api/assistant`
 
@@ -370,13 +412,13 @@ Test mode, buyer checkout only. **No webhooks, no Connect, no payouts, no subscr
 1. Buyer creates an order → `POST /api/orders`.
 2. Buyer requests checkout → `POST /api/payments/checkout-session` with `{ orderId }`.
 3. Backend loads the order, confirms the caller owns it and that it is still `pending_payment`.
-4. Backend builds a Checkout Session with dynamic `price_data` from the order's own stored amount. There is no `STRIPE_PRICE_ID` and no price from the frontend.
+4. Backend builds a Checkout Session with dynamic `price_data` from the order's own stored amount, and sets `customer_email` from the **verified user record** so the buyer's registered email is pre-filled on the hosted page. There is no `STRIPE_PRICE_ID`, and neither the price nor the email is taken from the request body.
 5. Backend writes a `payments` record with status `created` and returns `{ sessionId, url }`.
 6. Frontend redirects the buyer to `url`.
 7. Stripe redirects back to `CLIENT_URL/payment/success?session_id={CHECKOUT_SESSION_ID}` or `/payment/cancel?orderId=...`.
 8. Frontend posts the session id → `POST /api/payments/verify`.
 9. Backend retrieves the session from Stripe and checks: the session's `metadata.orderId` matches the payment record, the caller is the buyer, `payment_status === "paid"`, and `amount_total` and `currency` match the order.
-10. On success the order becomes `paid`, the payment record becomes `paid`, listing stock is reduced, and the listing is marked `sold` when stock hits zero.
+10. On success the order becomes `paid`, the payment record becomes `paid` and listing stock is reduced. Stock is clamped at zero and the **moderation status is left untouched**, so a sold-out listing stays publicly visible and approved.
 
 Verification is **idempotent**: the status transition is an atomic conditional update, so repeated calls cannot reduce stock twice. The response reports `alreadyVerified`.
 
@@ -394,6 +436,6 @@ npm test
 
 The suite runs the real server against a **disposable `bechedaw_test_db`**, which it drops afterwards, and against a **local JWKS endpoint** using a freshly generated Ed25519 keypair. The production database and Better Auth's real signing key are never touched.
 
-102 checks cover token forgery, expiry, wrong issuer and unknown signing keys; privilege-escalation attempts; admin-only routes; seller approval gating; listing and order ownership; moderation visibility; server-side price calculation; Stripe session creation; review eligibility; and input validation.
+144 checks cover token forgery, expiry, wrong issuer and unknown signing keys; privilege-escalation attempts; admin-only routes; the buyer-only purchase restriction; seller approval gating; listing and order ownership; moderation visibility; sold-out visibility and restocking; server-side price calculation; Stripe session creation and `customer_email`; review content and rating summaries; and input validation.
 
 Stripe session creation runs against the live test-mode API. Completing a payment needs Stripe's hosted page, so the "paid" branch of `/verify` is exercised manually rather than automatically.
