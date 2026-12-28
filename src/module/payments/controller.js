@@ -50,6 +50,9 @@ export const createCheckoutSession = asyncHandler(async (req, res) => {
     ],
     success_url: `${frontendUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${frontendUrl}/payment/cancel?orderId=${order._id.toString()}`,
+    // Taken from the verified user record loaded by requireAuth, never from
+    // the request body, so the buyer cannot present someone else's email.
+    customer_email: req.user.email,
     client_reference_id: order._id.toString(),
     metadata: {
       orderId: order._id.toString(),
@@ -142,10 +145,13 @@ export const verifyPayment = asyncHandler(async (req, res) => {
       { $inc: { quantity: -order.quantity }, $set: { updatedAt: now } },
     );
 
-    // Mark the listing sold out once nothing is left.
+    // Never let concurrent purchases push stock below zero.
+    // The moderation status is deliberately left untouched: running out of
+    // stock makes a listing unavailable, not unapproved, and it stays visible
+    // in the public browse results.
     await collections.listings().updateOne(
-      { _id: order.listingId, quantity: { $lte: 0 } },
-      { $set: { status: 'sold', quantity: 0, updatedAt: now } },
+      { _id: order.listingId, quantity: { $lt: 0 } },
+      { $set: { quantity: 0, updatedAt: now } },
     );
   }
 
