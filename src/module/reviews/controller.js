@@ -37,25 +37,56 @@ export const createReview = asyncHandler(async (req, res) => {
   sendSuccess(res, 201, { _id: result.insertedId, ...review });
 });
 
-/** Attaches reviewer names for display. */
-async function attachReviewers(reviews) {
+/**
+ * Attaches the reviewer, the listing and the seller, so a review card can show
+ * the product name, the seller name, the rating and the comment together.
+ *
+ * Reviewers and sellers both live in the 'user' collection, so one user query
+ * covers both. Nothing is denormalised into the review document: these details
+ * are read from the existing listingId and sellerId references on each request.
+ * A deleted listing or user resolves to null instead of breaking the response.
+ */
+async function attachReviewContext(reviews) {
   if (reviews.length === 0) return [];
 
-  const reviewerIds = [...new Set(reviews.map((review) => String(review.reviewerId)))];
-  const reviewers = await collections
-    .users()
-    .find(
-      { _id: { $in: reviewerIds.map((id) => toObjectId(id, 'reviewerId')) } },
-      { projection: { name: 1, image: 1 } },
-    )
-    .toArray();
+  const userIds = [
+    ...new Set(reviews.flatMap((review) => [String(review.reviewerId), String(review.sellerId)])),
+  ];
+  const listingIds = [...new Set(reviews.map((review) => String(review.listingId)))];
 
-  const reviewerById = new Map(reviewers.map((reviewer) => [reviewer._id.toString(), reviewer]));
+  const [users, listings] = await Promise.all([
+    collections
+      .users()
+      .find(
+        { _id: { $in: userIds.map((id) => toObjectId(id, 'user id')) } },
+        { projection: { name: 1, image: 1, shopName: 1 } },
+      )
+      .toArray(),
+    // Only the title is needed. Listing images are deliberately left out.
+    collections
+      .listings()
+      .find(
+        { _id: { $in: listingIds.map((id) => toObjectId(id, 'listing id')) } },
+        { projection: { title: 1 } },
+      )
+      .toArray(),
+  ]);
 
-  return reviews.map((review) => ({
-    ...review,
-    reviewer: reviewerById.get(String(review.reviewerId)) || null,
-  }));
+  const userById = new Map(users.map((user) => [user._id.toString(), user]));
+  const listingById = new Map(listings.map((listing) => [listing._id.toString(), listing]));
+
+  return reviews.map((review) => {
+    const listing = listingById.get(String(review.listingId));
+    const seller = userById.get(String(review.sellerId));
+    const reviewer = userById.get(String(review.reviewerId));
+
+    return {
+      ...review,
+      listing: listing ? { _id: listing._id, title: listing.title } : null,
+      seller: seller ? { _id: seller._id, name: seller.name, shopName: seller.shopName || '' } : null,
+      reviewer: reviewer ? { _id: reviewer._id, name: reviewer.name, image: reviewer.image || '' } : null,
+    };
+  });
 }
 
 /** Public: reviews for one listing, with a rating summary. */
@@ -71,7 +102,7 @@ export const getListingReviews = asyncHandler(async (req, res) => {
     getRatingSummary({ listingId }),
   ]);
 
-  sendPaginated(res, await attachReviewers(reviews), { page, limit, total }, { summary });
+  sendPaginated(res, await attachReviewContext(reviews), { page, limit, total }, { summary });
 });
 
 /** Public: a listing's rating summary on its own. */
@@ -92,7 +123,7 @@ export const getSellerReviews = asyncHandler(async (req, res) => {
     reviewsCollection().countDocuments(filter),
   ]);
 
-  sendPaginated(res, await attachReviewers(reviews), { page, limit, total });
+  sendPaginated(res, await attachReviewContext(reviews), { page, limit, total });
 });
 
 /** Public: a seller's rating summary. */
@@ -108,7 +139,7 @@ export const getMyReviews = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .toArray();
 
-  sendSuccess(res, 200, reviews);
+  sendSuccess(res, 200, await attachReviewContext(reviews));
 });
 
 /** Reviewer or admin: delete a review. */
@@ -140,7 +171,7 @@ export const getAllReviews = asyncHandler(async (req, res) => {
     reviewsCollection().countDocuments(filter),
   ]);
 
-  sendPaginated(res, await attachReviewers(reviews), { page, limit, total });
+  sendPaginated(res, await attachReviewContext(reviews), { page, limit, total });
 });
 
 /** Admin: hide or restore a review. */
