@@ -9,10 +9,6 @@ export function toObjectId(value, fieldName = 'id') {
   return new ObjectId(value);
 }
 
-export function isValidObjectId(value) {
-  return ObjectId.isValid(value);
-}
-
 /**
  * Returns a trimmed string, enforcing presence and length.
  * Anything that is not a string is rejected, which also blocks objects

@@ -20,7 +20,9 @@ app.use(
       if (!origin || env.allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error(`Origin not allowed by CORS: ${origin}`));
+      // Disallowed: respond without CORS headers so the browser blocks it,
+      // rather than raising a server error.
+      return callback(null, false);
     },
     credentials: true,
   }),

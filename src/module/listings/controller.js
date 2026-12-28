@@ -3,6 +3,7 @@ import { asyncHandler, notFound, badRequest, forbidden } from '../../utils/apiEr
 import { sendSuccess, sendPaginated } from '../../utils/response.js';
 import { toObjectId, getPagination, requireEnum, optionalString } from '../../utils/validate.js';
 import { isOwnerOrAdmin } from '../../middleware/auth.js';
+import { ACTIVE_ORDER_STATUSES } from '../orders/model.js';
 import {
   listingsCollection,
   buildListing,
@@ -152,7 +153,7 @@ export const deleteListing = asyncHandler(async (req, res) => {
   // would break the buyer's history, so it is blocked.
   const activeOrders = await collections.orders().countDocuments({
     listingId,
-    status: { $in: ['pending_payment', 'paid', 'processing', 'shipped'] },
+    status: { $in: ACTIVE_ORDER_STATUSES },
   });
   if (activeOrders > 0) {
     throw badRequest(

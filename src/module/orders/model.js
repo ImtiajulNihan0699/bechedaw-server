@@ -12,8 +12,6 @@ export const ORDER_STATUSES = [
   'cancelled',
 ];
 
-export const PAYMENT_STATUSES = ['unpaid', 'paid', 'failed'];
-
 /** Statuses that mean the order is still live and holding the item. */
 export const ACTIVE_ORDER_STATUSES = ['pending_payment', 'paid', 'processing', 'shipped'];
 

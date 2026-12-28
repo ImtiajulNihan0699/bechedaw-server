@@ -29,6 +29,8 @@ export const createCheckoutSession = asyncHandler(async (req, res) => {
   }
 
   const stripe = getStripe();
+  // First configured origin is where Stripe sends the buyer back.
+  const frontendUrl = env.allowedOrigins[0];
 
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
@@ -46,8 +48,8 @@ export const createCheckoutSession = asyncHandler(async (req, res) => {
         },
       },
     ],
-    success_url: `${env.clientUrl.split(',')[0]}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${env.clientUrl.split(',')[0]}/payment/cancel?orderId=${order._id.toString()}`,
+    success_url: `${frontendUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${frontendUrl}/payment/cancel?orderId=${order._id.toString()}`,
     client_reference_id: order._id.toString(),
     metadata: {
       orderId: order._id.toString(),
