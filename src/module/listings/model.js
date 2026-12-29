@@ -39,6 +39,40 @@ export const PUBLIC_LISTING_FILTER = {
   moderationStatus: 'approved',
 };
 
+/**
+ * The only listing fields any public caller receives.
+ *
+ * Declared as an allowlist rather than an exclusion, so a field added to the
+ * listing document later is private by default and has to be opted in here.
+ * 'moderationNote' is deliberately absent: it holds admin-authored review
+ * commentary meant for the seller, not for the public.
+ */
+export const PUBLIC_LISTING_PROJECTION = {
+  title: 1,
+  description: 1,
+  price: 1,
+  currency: 1,
+  quantity: 1,
+  categoryId: 1,
+  sellerId: 1,
+  condition: 1,
+  location: 1,
+  images: 1,
+  status: 1,
+  moderationStatus: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+/** Removes fields a public caller must not see from a single listing. */
+export function toPublicListing(listing) {
+  const publicListing = {};
+  for (const field of ['_id', ...Object.keys(PUBLIC_LISTING_PROJECTION)]) {
+    if (listing[field] !== undefined) publicListing[field] = listing[field];
+  }
+  return publicListing;
+}
+
 /** Whether a listing should be shown to anyone browsing publicly. */
 export function isPubliclyVisible(listing) {
   return listing.moderationStatus === 'approved' && PUBLIC_LISTING_STATUSES.includes(listing.status);

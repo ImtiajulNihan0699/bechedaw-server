@@ -15,6 +15,8 @@ import {
   MODERATION_STATUSES,
   isPubliclyVisible,
   withAvailability,
+  toPublicListing,
+  PUBLIC_LISTING_PROJECTION,
 } from './model.js';
 
 /** Public: browse approved, active listings with search, filters and sorting. */
@@ -24,7 +26,12 @@ export const getPublicListings = asyncHandler(async (req, res) => {
   const sort = buildSort(req.query.sort);
 
   const [listings, total] = await Promise.all([
-    listingsCollection().find(filter).sort(sort).skip(skip).limit(limit).toArray(),
+    listingsCollection()
+      .find(filter, { projection: PUBLIC_LISTING_PROJECTION })
+      .sort(sort)
+      .skip(skip)
+      .limit(limit)
+      .toArray(),
     listingsCollection().countDocuments(filter),
   ]);
 
@@ -44,7 +51,11 @@ export const getListingById = asyncHandler(async (req, res) => {
     throw notFound('Listing not found');
   }
 
-  const [withRelations] = await attachListingRelations([listing]);
+  // Owners and admins see the full record, including the moderation note.
+  // Everyone else gets the public field set only.
+  const visibleListing = isOwnerOrAdmin(req.user, listing.sellerId) ? listing : toPublicListing(listing);
+
+  const [withRelations] = await attachListingRelations([visibleListing]);
   sendSuccess(res, 200, withRelations);
 });
 
