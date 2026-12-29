@@ -2,7 +2,7 @@
 
 Backend API for **Bechedaw**, a community buy-and-sell marketplace.
 
-Express 5 · native MongoDB driver · ES modules · Better Auth JWT verification · Stripe Checkout · Google Gemini
+Express 5 · native MongoDB driver · ES modules · Better Auth JWT verification · Stripe Checkout
 
 ---
 
@@ -53,12 +53,12 @@ Copy `.env.example` and fill it in. **Never commit `.env`.**
 | `JWT_AUDIENCE` | no | Expected `aud`. Blank skips the check |
 | `STRIPE_SECRET_KEY` | for payments | Stripe **test** secret key |
 | `CURRENCY` | no | Checkout currency. Default `bdt` |
-| `GEMINI_API_KEY` | for assistant | Google Gemini key. Stays server-side |
-| `GEMINI_MODEL` | no | Default `gemini-2.5-flash` |
 
 \* unless `MONGODB_URI` is set.
 
-Missing variables are reported in the startup log by **name only**. Payments and the assistant degrade to `503` rather than preventing startup.
+Missing variables are reported in the startup log by **name only**. Payments degrade to `503` rather than preventing startup.
+
+> The Bechedaw Assistant now runs in the Next.js frontend, so `GEMINI_API_KEY` belongs in the frontend's environment. This service holds no Gemini configuration.
 
 ---
 
@@ -75,7 +75,7 @@ src/
   middleware/
     auth.js                JWT verification and authorization guards
     errorHandler.js        JSON 404 and central error handler
-    rateLimit.js           in-memory limiter for the assistant
+    rateLimit.js           shared in-memory limiter (currently unmounted)
   utils/
     apiError.js            ApiError, helpers, asyncHandler
     validate.js            input validation, ObjectId checks, pagination
@@ -88,7 +88,7 @@ src/
 tests/api.test.mjs         end-to-end suite
 ```
 
-Modules: `users`, `categories`, `listings`, `orders`, `payments`, `reviews`, `sellerApplications`, `assistant`.
+Modules: `users`, `categories`, `listings`, `orders`, `payments`, `reviews`, `sellerApplications`.
 
 There is no service layer and no ORM — controllers talk to collections through the native driver.
 
@@ -169,9 +169,8 @@ Stack traces and database internals are never sent to clients.
 | `403` | Authenticated but not allowed (role, ownership, suspension) |
 | `404` | Not found, or hidden from this caller |
 | `409` | Duplicate |
-| `429` | Rate limited (assistant) |
 | `500` | Unexpected server error |
-| `503` | Payments or assistant not configured |
+| `503` | Payments not configured |
 
 **Pagination query params:** `page` (default 1), `limit` (default 12, max 100).
 
@@ -239,6 +238,10 @@ Base path: `/api`. "Auth" shows what each route requires.
 ```
 
 A new listing starts `status: "active"`, `moderationStatus: "pending"` and is **not** publicly visible until an admin approves it. Editing `title`, `description` or `images` returns it to the moderation queue, so approved content cannot be swapped out afterwards.
+
+#### Public field boundary
+
+Public listing responses are built from an explicit allowlist (`PUBLIC_LISTING_PROJECTION` in [src/module/listings/model.js](src/module/listings/model.js)), not an exclusion list, so a field added to the listing document later is private until it is opted in. `moderationNote` is deliberately excluded. Sellers and admins still receive the full record on their own routes.
 
 #### Availability vs moderation
 
@@ -356,14 +359,57 @@ Every review response embeds the product name, the seller and the reviewer, read
 
 Listing images are deliberately excluded. A deleted listing or user resolves to `null` rather than breaking the response. Only `status: "visible"` reviews count toward any public rating summary, including the `reviewSummary` on listing cards.
 
-### Assistant — `/api/assistant`
+### Bechedaw Assistant — moved to the frontend
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/status` | public | `{ available, model }` |
-| POST | `/chat` | public, rate limited | `{ message }` → `{ answer, referencedListings }` |
+The Gemini-powered assistant **is no longer part of this service.** It now runs as a Next.js server-side API route in the frontend repository:
 
-Answers are grounded in listings read from MongoDB at request time. Only public listing fields are sent to Gemini — never user, order or payment data. The model is instructed to recommend only listings that exist and to decline off-topic questions. Limit: 20 requests per IP per 10 minutes.
+```
+Visitor (guest or signed in) → Next.js /api/chat → Gemini API
+                                      ↓
+                        GET /api/listings on this backend
+```
+
+`GET /api/assistant/chat` and `GET /api/assistant/status` are **removed** and now return `404`. `GEMINI_API_KEY` is no longer read here.
+
+**What the Next.js route should call.** Use the existing public listings endpoint — there is no separate AI endpoint, and none is needed:
+
+```http
+GET /api/listings?search=iphone&limit=20
+GET /api/listings?category=<categoryId>&minPrice=1000&maxPrice=60000&sort=price_asc
+GET /api/listings?search=camera&inStock=true&limit=10
+```
+
+No `Authorization` header is required, and none should be sent. Each row contains everything needed to describe a listing truthfully:
+
+```json
+{
+  "_id": "6951...",
+  "title": "Used iPhone 13",
+  "description": "Good condition, 128GB, with charger and box.",
+  "price": 55000,
+  "currency": "bdt",
+  "quantity": 2,
+  "condition": "used",
+  "location": "Dhaka",
+  "status": "active",
+  "moderationStatus": "approved",
+  "inStock": true,
+  "availability": "in_stock",
+  "category": { "_id": "...", "name": "Electronics", "slug": "electronics" },
+  "seller":   { "_id": "...", "name": "Rahim", "shopName": "Rahim Electronics" },
+  "reviewSummary": { "averageRating": 4.5, "totalReviews": 12 }
+}
+```
+
+**Guarantees the assistant can rely on**
+
+- Only `moderationStatus: "approved"` listings are returned. Pending and rejected listings never appear, in the feed or in detail.
+- Seller-deactivated (`inactive`) listings never appear.
+- `availability` is `"sold_out"` whenever `quantity` is `0`. **A sold-out listing is still returned, so it must not be offered as purchasable** — check `inStock` before recommending a purchase, or request `?inStock=true`.
+- The seller object carries only `_id`, `name`, `image` and `shopName`. No email, phone, address or role.
+- `moderationNote` (admin review commentary) is never in a public response. Only the listing's owner and admins see it.
+
+**What the assistant cannot reach.** Every private route requires a Bearer token, so an unauthenticated Next.js route cannot read buyer orders, payment records, the user directory, seller dashboards, admin listings or seller applications, and cannot create or modify any record. This is covered by tests.
 
 ---
 
@@ -436,6 +482,6 @@ npm test
 
 The suite runs the real server against a **disposable `bechedaw_test_db`**, which it drops afterwards, and against a **local JWKS endpoint** using a freshly generated Ed25519 keypair. The production database and Better Auth's real signing key are never touched.
 
-144 checks cover token forgery, expiry, wrong issuer and unknown signing keys; privilege-escalation attempts; admin-only routes; the buyer-only purchase restriction; seller approval gating; listing and order ownership; moderation visibility; sold-out visibility and restocking; server-side price calculation; Stripe session creation and `customer_email`; review content and rating summaries; and input validation.
+168 checks cover token forgery, expiry, wrong issuer and unknown signing keys; privilege-escalation attempts; admin-only routes; the buyer-only purchase restriction; seller approval gating; listing and order ownership; moderation visibility; sold-out visibility and restocking; server-side price calculation; Stripe session creation and `customer_email`; review content and rating summaries; and input validation. A dedicated section checks the public listing data boundary the Next.js assistant route depends on: approved-only results, hidden pending/rejected listings, flagged sold-out rows, no moderation notes, seller fields limited to public ones, and every private read and write route refusing an unauthenticated caller.
 
 Stripe session creation runs against the live test-mode API. Completing a payment needs Stripe's hosted page, so the "paid" branch of `/verify` is exercised manually rather than automatically.
