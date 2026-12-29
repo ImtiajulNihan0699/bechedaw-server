@@ -42,9 +42,6 @@ export const env = {
   stripeSecretKey: read('STRIPE_SECRET_KEY'),
   currency: read('CURRENCY', 'bdt').toLowerCase(),
 
-  // Gemini
-  geminiApiKey: read('GEMINI_API_KEY'),
-  geminiModel: read('GEMINI_MODEL', 'gemini-2.5-flash'),
 };
 
 /**
@@ -60,7 +57,6 @@ export function checkEnv() {
     if (!env.dbPassword) missing.push('DB_PASSWORD');
   }
   if (!env.stripeSecretKey) missing.push('STRIPE_SECRET_KEY (payments will be unavailable)');
-  if (!env.geminiApiKey) missing.push('GEMINI_API_KEY (assistant will be unavailable)');
 
   if (missing.length > 0) {
     console.warn('Missing environment variables:', missing.join(', '));

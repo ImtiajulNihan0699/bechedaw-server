@@ -1,8 +1,11 @@
 import { ApiError } from '../utils/apiError.js';
 
 /**
- * A small in-memory rate limiter, used to stop the assistant endpoint from
- * burning through the Gemini quota. Kept dependency-free on purpose.
+ * A small in-memory rate limiter, kept dependency-free on purpose.
+ *
+ * Retained as shared middleware for any route that needs throttling. It is
+ * currently not mounted on any route: its previous user, the assistant
+ * endpoint, now lives in the Next.js frontend.
  *
  * The counters live in this process, so the limit resets on restart and
  * applies per instance. That is fine for a single-server deployment.
