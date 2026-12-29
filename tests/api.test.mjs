@@ -859,23 +859,101 @@ async function main() {
     check('reviewer can delete their own review', ownDelete.status === 200, `status ${ownDelete.status}`);
   }
 
-  // ---------------------------------------------------------- assistant
-  section('Assistant');
+  // ------------------------------- public listing data for the Next.js assistant
+  section('Public listing data boundary');
   {
-    const status = await api('GET', '/api/assistant/status');
-    check('assistant status endpoint responds', status.status === 200, `status ${status.status}`);
+    // The old in-backend assistant is gone.
+    const goneChat = await api('POST', '/api/assistant/chat', { body: { message: 'hello' } });
+    check('removed assistant chat route returns 404', goneChat.status === 404, `status ${goneChat.status}`);
+    const goneStatus = await api('GET', '/api/assistant/status');
+    check('removed assistant status route returns 404', goneStatus.status === 404, `status ${goneStatus.status}`);
 
-    const chat = await api('POST', '/api/assistant/chat', { body: { message: 'Do you have any iPhones for sale?' } });
-    if (status.body && status.body.data && status.body.data.available === false) {
-      check('assistant reports 503 when GEMINI_API_KEY is absent', chat.status === 503, `status ${chat.status}`);
-    } else {
-      check('assistant answers a marketplace question', chat.status === 200, JSON.stringify(chat.body).slice(0, 200));
-      check('answer is grounded in real listings',
-        chat.status === 200 && Array.isArray(chat.body.data.referencedListings));
+    // What the Next.js route will actually call, with no credentials at all.
+    const feed = await api('GET', '/api/listings?limit=50');
+    check('public feed is readable with no token', feed.status === 200, `status ${feed.status}`);
+
+    const rows = feed.status === 200 ? feed.body.data : [];
+    check('public feed returns only approved listings',
+      rows.length > 0 && rows.every((row) => row.moderationStatus === 'approved'),
+      `statuses: ${[...new Set(rows.map((r) => r.moderationStatus))].join(',')}`);
+    check('public feed excludes seller-deactivated listings',
+      rows.every((row) => row.status !== 'inactive'));
+
+    // Every field the assistant needs to describe a listing truthfully.
+    const sample = rows[0] || {};
+    const requiredFields = ['_id', 'title', 'description', 'price', 'currency', 'condition', 'location', 'quantity', 'inStock', 'availability'];
+    const missingFields = requiredFields.filter((field) => sample[field] === undefined);
+    check('public listing carries every field the assistant needs',
+      missingFields.length === 0, `missing: ${missingFields.join(', ')}`);
+    check('public listing carries the category name',
+      Boolean(sample.category) && typeof sample.category.name === 'string',
+      JSON.stringify(sample.category || null));
+    check('public listing carries the seller public name',
+      Boolean(sample.seller) && typeof sample.seller.name === 'string',
+      JSON.stringify(sample.seller || null));
+
+    // Nothing private may ride along.
+    const leakedSellerFields = rows.flatMap((row) =>
+      Object.keys(row.seller || {}).filter((field) => !['_id', 'name', 'image', 'shopName'].includes(field)),
+    );
+    check('seller object exposes only public fields',
+      leakedSellerFields.length === 0, `leaked: ${[...new Set(leakedSellerFields)].join(', ')}`);
+    check('public feed never exposes the admin moderation note',
+      rows.every((row) => row.moderationNote === undefined),
+      'moderationNote present on a public listing');
+
+    const detail = await api('GET', `/api/listings/${listingId}`);
+    check('public listing detail hides the moderation note',
+      detail.status === 200 && detail.body.data.moderationNote === undefined,
+      `moderationNote: ${detail.status === 200 ? JSON.stringify(detail.body.data.moderationNote) : 'n/a'}`);
+
+    const ownerDetail = await api('GET', `/api/listings/${listingId}`, { token: sellerToken });
+    check('the owner still sees their own moderation note',
+      ownerDetail.status === 200 && ownerDetail.body.data.moderationNote !== undefined,
+      `status ${ownerDetail.status}`);
+
+    // Sold-out items must be identifiable so they are never offered as buyable.
+    const soldOutRows = rows.filter((row) => row.quantity === 0);
+    check('sold-out listings are flagged, not hidden',
+      soldOutRows.length > 0 && soldOutRows.every((row) => row.availability === 'sold_out' && row.inStock === false),
+      `${soldOutRows.length} sold-out row(s) found`);
+
+    // Search and filters still work for an anonymous caller.
+    const searched = await api('GET', '/api/listings?search=iPhone&sort=price_desc&page=1&limit=5');
+    check('anonymous search, sort and pagination still work',
+      searched.status === 200 && searched.body.pagination.limit === 5 &&
+      searched.body.data.every((row) => /iphone/i.test(row.title) || /iphone/i.test(row.description)),
+      `status ${searched.status}`);
+
+    // The private surface stays closed to the unauthenticated assistant route.
+    for (const [label, route] of [
+      ['buyer orders', '/api/orders/my'],
+      ['all orders', '/api/orders/admin/all'],
+      ['payment records', '/api/payments/my'],
+      ['all payments', '/api/payments/admin/all'],
+      ['user directory', '/api/users'],
+      ['own profile', '/api/users/me'],
+      ['seller dashboard', '/api/listings/my/listings'],
+      ['admin listings', '/api/listings/admin/all'],
+      ['seller applications', '/api/seller-applications'],
+    ]) {
+      const blocked = await api('GET', route);
+      check(`unauthenticated access to ${label} is refused`, blocked.status === 401,
+        `${route} returned ${blocked.status}`);
     }
 
-    const empty = await api('POST', '/api/assistant/chat', { body: { message: '' } });
-    check('empty assistant message is rejected', empty.status === 400, `status ${empty.status}`);
+    // No write path is reachable without credentials either.
+    const writeAttempts = [
+      ['create a listing', 'POST', '/api/listings', { title: 'x', description: 'y', price: 1 }],
+      ['create an order', 'POST', '/api/orders', { listingId }],
+      ['start a checkout', 'POST', '/api/payments/checkout-session', { orderId }],
+      ['create a review', 'POST', '/api/reviews', { orderId, rating: 5, comment: 'nope' }],
+    ];
+    for (const [label, method, route, body] of writeAttempts) {
+      const blocked = await api(method, route, { body });
+      check(`unauthenticated attempt to ${label} is refused`, blocked.status === 401,
+        `${route} returned ${blocked.status}`);
+    }
   }
 
   // ------------------------------------------------------------ cleanup
