@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "test": "node tests/api.test.mjs"
+    "test": "node tests/env.test.mjs && node tests/api.test.mjs",
+    "test:env": "node tests/env.test.mjs",
+    "test:api": "node tests/api.test.mjs"
   },
   "keywords": [],
   "author": "",

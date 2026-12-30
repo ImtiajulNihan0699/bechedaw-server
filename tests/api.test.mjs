@@ -149,6 +149,41 @@ async function main() {
       JSON.stringify(missing.body).slice(0, 80));
   }
 
+  // ---------------------------------------------------------------- CORS
+  // CLIENT_URL is set to http://127.0.0.1:3000 at the top of this file, so the
+  // configured origin must be echoed back and every other origin refused.
+  section('CORS');
+  {
+    const configured = await fetch(`${BASE_URL}/health`, {
+      headers: { Origin: 'http://127.0.0.1:3000' },
+    });
+    check('the configured frontend origin is allowed',
+      configured.headers.get('access-control-allow-origin') === 'http://127.0.0.1:3000',
+      String(configured.headers.get('access-control-allow-origin')));
+
+    const trailing = await fetch(`${BASE_URL}/health`, {
+      headers: { Origin: 'http://127.0.0.1:3000/' },
+    });
+    check('an origin is matched exactly, not by prefix',
+      trailing.headers.get('access-control-allow-origin') === null,
+      String(trailing.headers.get('access-control-allow-origin')));
+
+    const foreign = await fetch(`${BASE_URL}/health`, {
+      headers: { Origin: 'https://attacker.example.com' },
+    });
+    check('an unconfigured origin receives no CORS header',
+      foreign.headers.get('access-control-allow-origin') === null,
+      String(foreign.headers.get('access-control-allow-origin')));
+
+    check('no wildcard origin is ever returned',
+      configured.headers.get('access-control-allow-origin') !== '*'
+        && foreign.headers.get('access-control-allow-origin') !== '*');
+
+    const noOrigin = await fetch(`${BASE_URL}/health`);
+    check('server-to-server requests without an Origin still work',
+      noOrigin.status === 200, `status ${noOrigin.status}`);
+  }
+
   // --------------------------------------------------------------- auth
   section('Authentication');
   {
