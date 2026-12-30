@@ -46,8 +46,8 @@ Copy `.env.example` and fill it in. **Never commit `.env`.**
 | `MONGODB_URI` | no | Full connection string. Replaces the username/password pair |
 | `PORT` | no | Default `5000` |
 | `NODE_ENV` | no | `development` / `production` |
-| `CLIENT_URL` | yes | Frontend origin(s), comma-separated. Drives CORS and Stripe redirects |
-| `BETTER_AUTH_URL` | yes | Frontend Better Auth base URL. The JWKS endpoint is derived from it |
+| `CLIENT_URL` | yes in production | Frontend origin(s), comma-separated. Drives CORS and Stripe redirects. Defaults to `http://localhost:3000` in development only |
+| `BETTER_AUTH_URL` | yes in production | Frontend Better Auth base URL. The JWKS endpoint is derived from it. Defaults to `CLIENT_URL` |
 | `BETTER_AUTH_JWKS_URL` | no | Override the derived `<BETTER_AUTH_URL>/api/auth/jwks` |
 | `JWT_ISSUER` | no | Expected `iss`. Blank skips the check |
 | `JWT_AUDIENCE` | no | Expected `aud`. Blank skips the check |
@@ -57,6 +57,23 @@ Copy `.env.example` and fill it in. **Never commit `.env`.**
 \* unless `MONGODB_URI` is set.
 
 Missing variables are reported in the startup log by **name only**. Payments degrade to `503` rather than preventing startup.
+
+### Local development vs. production
+
+No production URL is hardcoded anywhere in `src/`. `CLIENT_URL` is the single source of truth for the frontend origin, and `BETTER_AUTH_URL` falls back to it.
+
+* **Development** — both default to `http://localhost:3000`, so `npm run dev` works with no URL configuration.
+* **Production** (`NODE_ENV=production`) — there is no localhost fallback. If `CLIENT_URL` is missing, or if any frontend URL still points at `localhost`, `127.0.0.1`, `0.0.0.0` or `[::1]`, the server **throws on startup** instead of serving traffic with CORS, Stripe redirects and login verification all quietly broken.
+
+A trailing slash is stripped from every configured URL, because a browser never sends one in the `Origin` header and Stripe rejects redirect URLs containing a double slash. The CORS check itself stays an exact match against the allowlist — there is no wildcard and no prefix matching.
+
+Set these in the hosting provider's environment (for Vercel, Project Settings → Environment Variables):
+
+```
+CLIENT_URL=https://your-frontend.vercel.app
+BETTER_AUTH_URL=https://your-frontend.vercel.app
+NODE_ENV=production
+```
 
 > The Bechedaw Assistant now runs in the Next.js frontend, so `GEMINI_API_KEY` belongs in the frontend's environment. This service holds no Gemini configuration.
 
