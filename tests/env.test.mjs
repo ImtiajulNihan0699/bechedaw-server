@@ -8,6 +8,7 @@
  *   node tests/env.test.mjs
  */
 import { execFileSync } from 'node:child_process';
+import path from 'node:path';
 
 let passed = 0;
 let failed = 0;
@@ -48,7 +49,11 @@ function loadEnv(overrides) {
   `;
 
   const childEnv = { ...process.env };
-  // Start from a clean slate so the developer's own .env cannot mask a case.
+  // Point dotenv at a file that does not exist, so the child loads no .env at
+  // all. Otherwise these cases would pass or fail depending on what the
+  // developer happens to have configured locally: a real CLIENT_URL in .env
+  // would mask the "not set" case entirely.
+  childEnv.DOTENV_CONFIG_PATH = path.join(process.cwd(), 'tests', '.env.absent');
   for (const key of ['CLIENT_URL', 'BETTER_AUTH_URL', 'BETTER_AUTH_JWKS_URL', 'NODE_ENV']) {
     delete childEnv[key];
   }
