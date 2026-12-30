@@ -29,8 +29,11 @@ export const createCheckoutSession = asyncHandler(async (req, res) => {
   }
 
   const stripe = getStripe();
-  // First configured origin is where Stripe sends the buyer back.
+  // First configured origin (CLIENT_URL) is where Stripe sends the buyer back.
   const frontendUrl = env.allowedOrigins[0];
+  if (!frontendUrl) {
+    throw new ApiError(503, 'Payments are not configured on this server (CLIENT_URL is missing)');
+  }
 
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',

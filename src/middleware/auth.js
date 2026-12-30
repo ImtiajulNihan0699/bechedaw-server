@@ -9,7 +9,24 @@ import { asyncHandler, unauthorized, forbidden } from '../utils/apiError.js';
  * jose fetches and caches them, so the backend never needs the private key
  * or a shared secret.
  */
-const jwks = createRemoteJWKSet(new URL(env.jwksUrl));
+let jwks = null;
+
+/**
+ * Built on first use, like the Stripe client, so a missing BETTER_AUTH_URL
+ * produces a clear message instead of an opaque "Invalid URL" crash while the
+ * module is still loading.
+ */
+function getJwks() {
+  if (!jwks) {
+    if (!env.jwksUrl) {
+      throw new Error(
+        'Cannot verify logins: set BETTER_AUTH_URL (or BETTER_AUTH_JWKS_URL) to the frontend authentication URL.',
+      );
+    }
+    jwks = createRemoteJWKSet(new URL(env.jwksUrl));
+  }
+  return jwks;
+}
 
 function readBearerToken(req) {
   const header = req.headers.authorization || '';
@@ -24,7 +41,7 @@ async function verifyToken(token) {
   if (env.jwtIssuer) options.issuer = env.jwtIssuer;
   if (env.jwtAudience) options.audience = env.jwtAudience;
 
-  const { payload } = await jwtVerify(token, jwks, options);
+  const { payload } = await jwtVerify(token, getJwks(), options);
   return payload;
 }
 
