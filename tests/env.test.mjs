@@ -81,47 +81,97 @@ section('Local development still works');
     result.jwksUrl === 'http://localhost:3000/api/auth/jwks', result.jwksUrl);
 }
 
-section('Production rejects localhost');
+section('Production accepts localhost');
 {
-  const missing = loadEnv({ NODE_ENV: 'production' });
-  check('production refuses to start without CLIENT_URL',
-    missing.ok === false && /CLIENT_URL is not set/.test(missing.error || ''), missing.error || 'no error thrown');
-
+  // The backend is deployable on its own, before any frontend exists, so a
+  // loopback frontend URL must not stop it from starting.
   const local = loadEnv({ NODE_ENV: 'production', CLIENT_URL: 'http://localhost:3000' });
-  check('production refuses a localhost CLIENT_URL',
-    local.ok === false && /CLIENT_URL points at a local address/.test(local.error || ''),
-    local.error || 'no error thrown');
+  check('production accepts a localhost CLIENT_URL',
+    local.ok === true, local.error || '');
+  check('a localhost CLIENT_URL still drives the CORS allowlist',
+    JSON.stringify(local.allowedOrigins) === JSON.stringify(['http://localhost:3000']),
+    JSON.stringify(local.allowedOrigins));
+  check('a localhost BETTER_AUTH_URL is derived from it',
+    local.betterAuthUrl === 'http://localhost:3000', local.betterAuthUrl);
+  check('a localhost JWKS URL is derived from it',
+    local.jwksUrl === 'http://localhost:3000/api/auth/jwks', local.jwksUrl);
 
   const loopback = loadEnv({ NODE_ENV: 'production', CLIENT_URL: 'http://127.0.0.1:3000' });
-  check('production refuses a 127.0.0.1 CLIENT_URL',
-    loopback.ok === false, loopback.error || 'no error thrown');
+  check('production accepts a 127.0.0.1 CLIENT_URL', loopback.ok === true, loopback.error || '');
+
+  const explicitLocalAuth = loadEnv({
+    NODE_ENV: 'production',
+    CLIENT_URL: 'http://localhost:3000',
+    BETTER_AUTH_URL: 'http://localhost:3000',
+    BETTER_AUTH_JWKS_URL: 'http://127.0.0.1:3000/api/auth/jwks',
+  });
+  check('production accepts localhost for all three URL settings at once',
+    explicitLocalAuth.ok === true, explicitLocalAuth.error || '');
 
   const mixed = loadEnv({
     NODE_ENV: 'production',
     CLIENT_URL: 'https://bechedaw.example.com,http://localhost:3000',
   });
-  check('production refuses a localhost origin hidden in a comma list',
-    mixed.ok === false, mixed.error || 'no error thrown');
+  check('a deployed origin and a localhost origin can be allowed together',
+    mixed.ok === true
+      && JSON.stringify(mixed.allowedOrigins)
+        === JSON.stringify(['https://bechedaw.example.com', 'http://localhost:3000']),
+    mixed.error || JSON.stringify(mixed.allowedOrigins));
+}
 
-  const localAuth = loadEnv({
+section('Production still rejects missing and malformed values');
+{
+  const missing = loadEnv({ NODE_ENV: 'production' });
+  check('production refuses to start without CLIENT_URL',
+    missing.ok === false && /CLIENT_URL is not set/.test(missing.error || ''),
+    missing.error || 'no error thrown');
+
+  const noScheme = loadEnv({ NODE_ENV: 'production', CLIENT_URL: 'bechedaw.example.com' });
+  check('production refuses a CLIENT_URL with no scheme',
+    noScheme.ok === false && /CLIENT_URL is not a valid http\(s\) URL/.test(noScheme.error || ''),
+    noScheme.error || 'no error thrown');
+
+  const wrongScheme = loadEnv({ NODE_ENV: 'production', CLIENT_URL: 'ftp://bechedaw.example.com' });
+  check('production refuses a non-http scheme',
+    wrongScheme.ok === false, wrongScheme.error || 'no error thrown');
+
+  const nonsense = loadEnv({ NODE_ENV: 'production', CLIENT_URL: 'not a url at all' });
+  check('production refuses an unparseable CLIENT_URL',
+    nonsense.ok === false, nonsense.error || 'no error thrown');
+
+  const badInList = loadEnv({
+    NODE_ENV: 'production',
+    CLIENT_URL: 'https://bechedaw.example.com,bechedaw.example.com',
+  });
+  check('production refuses a malformed origin hidden in a comma list',
+    badInList.ok === false, badInList.error || 'no error thrown');
+
+  const badAuth = loadEnv({
     NODE_ENV: 'production',
     CLIENT_URL: 'https://bechedaw.example.com',
-    BETTER_AUTH_URL: 'http://localhost:3000',
+    BETTER_AUTH_URL: 'auth.bechedaw.example.com',
   });
-  check('production refuses a localhost BETTER_AUTH_URL',
-    localAuth.ok === false && /BETTER_AUTH_URL points at a local address/.test(localAuth.error || ''),
-    localAuth.error || 'no error thrown');
+  check('production refuses a malformed BETTER_AUTH_URL',
+    badAuth.ok === false && /BETTER_AUTH_URL is not a valid http\(s\) URL/.test(badAuth.error || ''),
+    badAuth.error || 'no error thrown');
 
-  const localJwks = loadEnv({
+  const badJwks = loadEnv({
     NODE_ENV: 'production',
     CLIENT_URL: 'https://bechedaw.example.com',
-    BETTER_AUTH_JWKS_URL: 'http://127.0.0.1:4555/jwks',
+    BETTER_AUTH_JWKS_URL: 'wss://bechedaw.example.com/jwks',
   });
-  check('production refuses a localhost BETTER_AUTH_JWKS_URL',
-    localJwks.ok === false, localJwks.error || 'no error thrown');
+  check('production refuses a malformed BETTER_AUTH_JWKS_URL',
+    badJwks.ok === false, badJwks.error || 'no error thrown');
 
-  check('the production error never prints a variable value',
-    !/localhost|127\.0\.0\.1/.test(local.error || ''), local.error || '');
+  check('the error names the variable without printing its value',
+    /CLIENT_URL/.test(noScheme.error || '') && !/bechedaw\.example\.com/.test(noScheme.error || ''),
+    noScheme.error || '');
+}
+
+section('Development is unchanged by malformed values');
+{
+  const bad = loadEnv({ NODE_ENV: 'development', CLIENT_URL: 'not a url at all' });
+  check('development warns instead of refusing to start', bad.ok === true, bad.error || '');
 }
 
 section('Production accepts the deployed frontend');

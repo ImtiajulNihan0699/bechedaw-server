@@ -21,17 +21,31 @@ function normalizeUrl(value) {
   return value.trim().replace(/\/+$/, '');
 }
 
-/** True for any address that only resolves on the machine running the server. */
-function isLocalUrl(value) {
-  return /^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(value);
+/**
+ * True for a well-formed http(s) URL. A loopback address is perfectly valid:
+ * the backend is deployable on its own, before any frontend exists, and a
+ * localhost origin simply means no browser client is configured yet.
+ *
+ * This catches the mistakes that actually break things silently, such as a
+ * missing scheme ("bechedaw.vercel.app"), which would never match the Origin
+ * header and would make Stripe reject the redirect URL.
+ */
+function isValidHttpUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === 'http:' || parsed.protocol === 'https:';
 }
 
 const nodeEnv = read('NODE_ENV', 'development');
 const isProduction = nodeEnv === 'production';
 
-// Local development convenience only. In production CLIENT_URL must be set
-// explicitly: defaulting to localhost there would silently break CORS, the
-// Stripe redirects and JWKS discovery all at once, with no obvious error.
+// Development falls back to the usual Next.js origin. Production must name the
+// frontend origin explicitly, but any valid http(s) URL will do - including a
+// localhost one, so the backend can be deployed and smoke-tested on its own.
 const clientUrl = read('CLIENT_URL', isProduction ? '' : 'http://localhost:3000');
 const betterAuthUrl = normalizeUrl(read('BETTER_AUTH_URL', clientUrl));
 
@@ -70,9 +84,10 @@ export const env = {
 /**
  * Warns on startup about anything missing, so a misconfigured deployment is
  * obvious in the logs instead of failing later on a random request. In
- * production a missing or localhost frontend URL is fatal rather than a
+ * production a missing or malformed frontend URL is fatal rather than a
  * warning, because the deployment would otherwise serve traffic with CORS,
- * payments and authentication all quietly broken.
+ * payments and authentication all quietly broken. A localhost URL is valid
+ * everywhere: the backend is deployable before any frontend exists.
  *
  * Only variable names are ever printed, never values.
  */
@@ -95,27 +110,34 @@ export function checkEnv() {
     console.warn('Missing environment variables:', missing.join(', '));
   }
 
-  if (!isProduction) return;
-
   const problems = [];
   if (env.allowedOrigins.length === 0) problems.push('CLIENT_URL is not set');
   if (!env.jwksUrl) problems.push('BETTER_AUTH_URL is not set');
 
+  // Format only. A localhost URL is accepted in every environment.
   const urlsToCheck = [
     ['CLIENT_URL', env.allowedOrigins],
     ['BETTER_AUTH_URL', [env.betterAuthUrl]],
     ['BETTER_AUTH_JWKS_URL', [env.jwksUrl]],
   ];
   for (const [name, values] of urlsToCheck) {
-    if (values.some((value) => value && isLocalUrl(value))) {
-      problems.push(`${name} points at a local address`);
+    if (values.some((value) => value && !isValidHttpUrl(value))) {
+      problems.push(`${name} is not a valid http(s) URL`);
     }
   }
 
-  if (problems.length > 0) {
-    throw new Error(
-      `Invalid production configuration: ${problems.join('; ')}. ` +
-        'Set these to the deployed frontend URL before serving traffic.',
-    );
+  if (problems.length === 0) return;
+
+  // Development keeps going on a warning; a deployment that would serve
+  // traffic with broken CORS, redirects or login verification does not.
+  if (!isProduction) {
+    console.warn('Frontend URL configuration problem:', problems.join('; '));
+    return;
   }
+
+  throw new Error(
+    `Invalid production configuration: ${problems.join('; ')}. ` +
+      'Set CLIENT_URL to the frontend origin, for example http://localhost:3000 ' +
+      'while no frontend is deployed yet.',
+  );
 }

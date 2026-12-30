@@ -46,7 +46,7 @@ Copy `.env.example` and fill it in. **Never commit `.env`.**
 | `MONGODB_URI` | no | Full connection string. Replaces the username/password pair |
 | `PORT` | no | Default `5000` |
 | `NODE_ENV` | no | `development` / `production` |
-| `CLIENT_URL` | yes in production | Frontend origin(s), comma-separated. Drives CORS and Stripe redirects. Defaults to `http://localhost:3000` in development only |
+| `CLIENT_URL` | yes in production | Frontend origin(s), comma-separated. Drives CORS and Stripe redirects. Must be a valid `http(s)` URL; localhost is allowed. Defaults to `http://localhost:3000` in development only |
 | `BETTER_AUTH_URL` | yes in production | Frontend Better Auth base URL. The JWKS endpoint is derived from it. Defaults to `CLIENT_URL` |
 | `BETTER_AUTH_JWKS_URL` | no | Override the derived `<BETTER_AUTH_URL>/api/auth/jwks` |
 | `JWT_ISSUER` | no | Expected `iss`. Blank skips the check |
@@ -63,7 +63,9 @@ Missing variables are reported in the startup log by **name only**. Payments deg
 No production URL is hardcoded anywhere in `src/`. `CLIENT_URL` is the single source of truth for the frontend origin, and `BETTER_AUTH_URL` falls back to it.
 
 * **Development** — both default to `http://localhost:3000`, so `npm run dev` works with no URL configuration.
-* **Production** (`NODE_ENV=production`) — there is no localhost fallback. If `CLIENT_URL` is missing, or if any frontend URL still points at `localhost`, `127.0.0.1`, `0.0.0.0` or `[::1]`, the server **throws on startup** instead of serving traffic with CORS, Stripe redirects and login verification all quietly broken.
+* **Production** (`NODE_ENV=production`) — there is no fallback: `CLIENT_URL` must be set, and it must be a well-formed `http` or `https` URL. A missing or malformed value **throws on startup** rather than serving traffic with CORS, Stripe redirects and login verification all quietly broken.
+
+A **localhost URL is accepted in production**, so the backend can be deployed and smoke-tested on its own before any frontend exists. `CLIENT_URL=http://localhost:3000` is a perfectly valid production value; it simply means no browser client is configured yet, so public endpoints such as `/health` and `GET /api/listings` work while browser requests from a deployed frontend will not be allowed by CORS until `CLIENT_URL` names that frontend.
 
 A trailing slash is stripped from every configured URL, because a browser never sends one in the `Origin` header and Stripe rejects redirect URLs containing a double slash. The CORS check itself stays an exact match against the allowlist — there is no wildcard and no prefix matching.
 
