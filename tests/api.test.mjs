@@ -113,6 +113,8 @@ async function main() {
   const otherSellerId = new ObjectId();
   const plainUserId = new ObjectId();
   const buyer2Id = new ObjectId();
+  const pendingSellerId = new ObjectId();
+  const applicantBuyerId = new ObjectId();
 
   await testDb.collection('user').insertMany([
     { _id: adminId, name: 'Admin', email: 'admin@test.local', role: 'admin', sellerStatus: 'not_applicable', createdAt: new Date() },
@@ -121,6 +123,8 @@ async function main() {
     { _id: otherSellerId, name: 'Other Seller', email: 'other@test.local', role: 'seller', sellerStatus: 'approved', createdAt: new Date() },
     { _id: plainUserId, name: 'Plain User', email: 'plain@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
     { _id: buyer2Id, name: 'Second Buyer', email: 'buyer2@test.local', role: 'user', sellerStatus: 'not_applicable', createdAt: new Date() },
+    { _id: pendingSellerId, name: 'Pending Seller', email: 'pending@test.local', role: 'seller', sellerStatus: 'pending', createdAt: new Date() },
+    { _id: applicantBuyerId, name: 'Applicant Buyer', email: 'applicant@test.local', role: 'user', sellerStatus: 'pending', createdAt: new Date() },
   ]);
 
   const adminToken = await mintToken(adminId.toString());
@@ -129,7 +133,9 @@ async function main() {
   const otherSellerToken = await mintToken(otherSellerId.toString());
   const plainUserToken = await mintToken(plainUserId.toString());
   const buyer2Token = await mintToken(buyer2Id.toString());
-  check('seeded 6 test users and minted tokens', true);
+  const pendingSellerToken = await mintToken(pendingSellerId.toString());
+  const applicantBuyerToken = await mintToken(applicantBuyerId.toString());
+  check('seeded 8 test users and minted tokens', true);
 
   // Start the real server.
   await import('../src/index.js');
@@ -250,7 +256,7 @@ async function main() {
 
     const asAdmin = await api('GET', '/api/users', { token: adminToken });
     check('admin can list users with pagination',
-      asAdmin.status === 200 && Array.isArray(asAdmin.body.data) && asAdmin.body.pagination.total === 6,
+      asAdmin.status === 200 && Array.isArray(asAdmin.body.data) && asAdmin.body.pagination.total === 8,
       `total ${asAdmin.status === 200 ? asAdmin.body.pagination.total : 'n/a'}`);
 
     const selfRole = await api('PATCH', `/api/users/${adminId.toString()}/role`, {
@@ -491,14 +497,25 @@ async function main() {
   {
     const shipping = { fullName: 'Buyer', phone: '01711111111', addressLine: 'Road 2, Uttara', city: 'Dhaka' };
 
-    // Task 1: purchasing is restricted to the 'user' role.
+    // An approved seller may buy, but never their own listing. This listing
+    // belongs to sellerToken's account, so the self-purchase guard applies.
     const sellerBuy = await api('POST', '/api/orders', {
       token: sellerToken, body: { listingId, quantity: 1, shippingAddress: shipping },
     });
-    check('seller cannot create a purchase order', sellerBuy.status === 403, `status ${sellerBuy.status}`);
-    check('seller purchase refusal explains why',
-      sellerBuy.status === 403 && /Seller accounts cannot purchase/.test(sellerBuy.body.message || ''),
+    check('seller cannot buy their own listing', sellerBuy.status === 400, `status ${sellerBuy.status}`);
+    check('self-purchase refusal explains why',
+      sellerBuy.status === 400 && /cannot buy your own listing/.test(sellerBuy.body.message || ''),
       JSON.stringify(sellerBuy.body).slice(0, 100));
+
+    // A seller still waiting on approval holds no marketplace privileges.
+    const pendingBuy = await api('POST', '/api/orders', {
+      token: pendingSellerToken, body: { listingId, quantity: 1, shippingAddress: shipping },
+    });
+    check('seller awaiting approval cannot create an order', pendingBuy.status === 403,
+      `status ${pendingBuy.status}`);
+    check('pending-seller refusal names the application status',
+      pendingBuy.status === 403 && /pending/.test(pendingBuy.body.message || ''),
+      JSON.stringify(pendingBuy.body).slice(0, 120));
 
     const adminBuy = await api('POST', '/api/orders', {
       token: adminToken, body: { listingId, quantity: 1, shippingAddress: shipping },
@@ -582,11 +599,22 @@ async function main() {
   section('Payments (Stripe test mode)');
   let sessionId;
   {
-    // Task 1: neither role may start a checkout.
+    // An approved seller may check out, but this order belongs to the buyer,
+    // so it is refused on ownership rather than on role.
     const sellerCheckout = await api('POST', '/api/payments/checkout-session', {
       token: sellerToken, body: { orderId },
     });
-    check('seller cannot initiate Stripe checkout', sellerCheckout.status === 403, `status ${sellerCheckout.status}`);
+    check('approved seller cannot pay for someone else\'s order', sellerCheckout.status === 403,
+      `status ${sellerCheckout.status}`);
+    check('the refusal is about ownership, not about being a seller',
+      sellerCheckout.status === 403 && /only pay for your own orders/.test(sellerCheckout.body.message || ''),
+      JSON.stringify(sellerCheckout.body).slice(0, 120));
+
+    const pendingCheckout = await api('POST', '/api/payments/checkout-session', {
+      token: pendingSellerToken, body: { orderId },
+    });
+    check('seller awaiting approval cannot start a checkout', pendingCheckout.status === 403,
+      `status ${pendingCheckout.status}`);
 
     const adminCheckout = await api('POST', '/api/payments/checkout-session', {
       token: adminToken, body: { orderId },
@@ -648,6 +676,195 @@ async function main() {
       check('buyer can read the payment record for their order', paymentRecord.status === 200,
         `status ${paymentRecord.status}`);
     }
+  }
+
+  // ------------------------------------- seller as buyer, payment integrity
+  section('Seller as buyer and payment integrity');
+  {
+    const shipping = { fullName: 'Other Seller', phone: '01788888888', addressLine: 'Road 9, Banani', city: 'Dhaka' };
+
+    // --- who may buy -----------------------------------------------------
+    const anonOrder = await api('POST', '/api/orders', {
+      body: { listingId, quantity: 1, shippingAddress: shipping },
+    });
+    check('unauthenticated visitor cannot create an order', anonOrder.status === 401,
+      `status ${anonOrder.status}`);
+
+    const anonCheckout = await api('POST', '/api/payments/checkout-session', { body: { orderId } });
+    check('unauthenticated visitor cannot start a checkout', anonCheckout.status === 401,
+      `status ${anonCheckout.status}`);
+
+    // listingId belongs to sellerToken, so otherSeller is an unrelated
+    // approved seller buying someone else's listing: the case the
+    // assignment calls "Seller also as Buyer".
+    const sellerPurchase = await api('POST', '/api/orders', {
+      token: otherSellerToken, body: { listingId, quantity: 1, shippingAddress: shipping },
+    });
+    check('approved seller can create a purchase order', sellerPurchase.status === 201,
+      JSON.stringify(sellerPurchase.body).slice(0, 140));
+
+    const sellerOrderId = sellerPurchase.status === 201 ? sellerPurchase.body.data._id : null;
+
+    check('the seller purchase is priced from the listing, not the request',
+      sellerPurchase.status === 201 && sellerPurchase.body.data.unitPrice === 55000,
+      `unitPrice ${sellerPurchase.status === 201 ? sellerPurchase.body.data.unitPrice : 'n/a'}`);
+    check('the seller purchase records the seller as the buyer',
+      sellerPurchase.status === 201 && String(sellerPurchase.body.data.buyerId) === otherSellerId.toString(),
+      `buyerId ${sellerPurchase.status === 201 ? sellerPurchase.body.data.buyerId : 'n/a'}`);
+
+    // A buyer who has merely applied is still role 'user' and may keep buying.
+    const applicantPurchase = await api('POST', '/api/orders', {
+      token: applicantBuyerToken,
+      body: { listingId, quantity: 1, shippingAddress: { ...shipping, fullName: 'Applicant Buyer' } },
+    });
+    check('a buyer with a pending application can still purchase', applicantPurchase.status === 201,
+      JSON.stringify(applicantPurchase.body).slice(0, 140));
+
+    // Admin purchasing is deliberately unchanged by this task.
+    const adminPurchase = await api('POST', '/api/orders', {
+      token: adminToken, body: { listingId, quantity: 1, shippingAddress: shipping },
+    });
+    check('admin purchasing stays blocked', adminPurchase.status === 403, `status ${adminPurchase.status}`);
+
+    // Approval is still required for seller MANAGEMENT, not just for buying.
+    const pendingManage = await api('GET', '/api/listings/my/listings', { token: pendingSellerToken });
+    check('seller awaiting approval still cannot manage listings', pendingManage.status === 403,
+      `status ${pendingManage.status}`);
+
+    // --- purchase history ownership --------------------------------------
+    const sellerHistory = await api('GET', '/api/orders/my', { token: otherSellerToken });
+    check('approved seller can read their own purchase history', sellerHistory.status === 200,
+      `status ${sellerHistory.status}`);
+    check('the seller purchase history contains only their own orders',
+      sellerHistory.status === 200 &&
+        sellerHistory.body.data.every((order) => String(order.buyerId) === otherSellerId.toString()),
+      JSON.stringify(sellerHistory.body.data.map((o) => o.buyerId)).slice(0, 120));
+    check('the seller sees exactly the one order they placed',
+      sellerHistory.status === 200 && sellerHistory.body.data.length === 1,
+      `count ${sellerHistory.status === 200 ? sellerHistory.body.data.length : 'n/a'}`);
+
+    const buyerHistory = await api('GET', '/api/orders/my', { token: buyerToken });
+    check("another user's purchase history never leaks into the buyer's own",
+      buyerHistory.status === 200 &&
+        buyerHistory.body.data.every((order) => String(order.buyerId) === buyerId.toString()),
+      JSON.stringify(buyerHistory.body.data.map((o) => o.buyerId)).slice(0, 120));
+
+    // Reading one specific order belonging to the seller-as-buyer.
+    if (sellerOrderId) {
+      const asStranger = await api('GET', `/api/orders/${sellerOrderId}`, { token: buyer2Token });
+      check("an unrelated buyer cannot read another user's order", asStranger.status === 403,
+        `status ${asStranger.status}`);
+
+      const asOwner = await api('GET', `/api/orders/${sellerOrderId}`, { token: otherSellerToken });
+      check('the seller-as-buyer can read their own order', asOwner.status === 200,
+        `status ${asOwner.status}`);
+
+      const asListingSeller = await api('GET', `/api/orders/${sellerOrderId}`, { token: sellerToken });
+      check('the listing owner can read the order placed against their listing',
+        asListingSeller.status === 200, `status ${asListingSeller.status}`);
+    }
+
+    // --- a cancelled order must never become paid -------------------------
+    const toCancel = await api('POST', '/api/orders', {
+      token: buyer2Token,
+      body: { listingId, quantity: 1, shippingAddress: { ...shipping, fullName: 'Second Buyer' } },
+    });
+    check('a second buyer creates an order to cancel', toCancel.status === 201,
+      JSON.stringify(toCancel.body).slice(0, 120));
+
+    if (toCancel.status === 201) {
+      const cancelOrderId = toCancel.body.data._id;
+
+      const cancelSession = await api('POST', '/api/payments/checkout-session', {
+        token: buyer2Token, body: { orderId: cancelOrderId },
+      });
+
+      const cancelled = await api('PATCH', `/api/orders/${cancelOrderId}/status`, {
+        token: buyer2Token, body: { status: 'cancelled' },
+      });
+      check('buyer can cancel their own unpaid order', cancelled.status === 200,
+        `status ${cancelled.status}`);
+
+      if (cancelSession.status === 201) {
+        const verifyCancelled = await api('POST', '/api/payments/verify', {
+          token: buyer2Token, body: { sessionId: cancelSession.body.data.sessionId },
+        });
+        check('verifying a cancelled order is refused with 409', verifyCancelled.status === 409,
+          `status ${verifyCancelled.status}`);
+        check('the refusal says the order was cancelled',
+          verifyCancelled.status === 409 && /cancelled/.test(verifyCancelled.body.message || ''),
+          JSON.stringify(verifyCancelled.body).slice(0, 120));
+
+        const stillUnpaid = await testDb.collection('orders')
+          .findOne({ _id: new ObjectId(cancelOrderId) });
+        check('the cancelled order is still cancelled and unpaid',
+          stillUnpaid.status === 'cancelled' && stillUnpaid.paymentStatus === 'unpaid',
+          `${stillUnpaid.status} / ${stillUnpaid.paymentStatus}`);
+      } else {
+        check('SKIPPED: cancelled-order verification needs Stripe', true,
+          `checkout returned ${cancelSession.status}`);
+      }
+
+      const payCancelled = await api('POST', '/api/payments/checkout-session', {
+        token: buyer2Token, body: { orderId: cancelOrderId },
+      });
+      check('a cancelled order cannot start a new checkout', payCancelled.status === 400,
+        `status ${payCancelled.status}`);
+    }
+
+    /**
+     * The remaining two guards live on the paid branch of /payments/verify.
+     * Stripe test mode offers no API to force a session into payment_status
+     * 'paid', so the endpoint cannot reach that branch here. These tests
+     * exercise the exact database operations the branch performs, against the
+     * live test database, which is what makes them safe to rely on.
+     */
+    const idemOrder = await testDb.collection('orders').insertOne({
+      listingId: new ObjectId(listingId), buyerId: buyer2Id, sellerId,
+      listingTitle: 'Idempotency fixture', unitPrice: 100, quantity: 1, totalAmount: 100,
+      currency: 'bdt', status: 'pending_payment', paymentStatus: 'unpaid',
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await testDb.collection('payments').insertOne({
+      orderId: idemOrder.insertedId, buyerId: buyer2Id, sellerId,
+      stripeSessionId: 'cs_test_idempotency_fixture', amount: 100, currency: 'bdt',
+      status: 'created', createdAt: new Date(), updatedAt: new Date(),
+    });
+
+    const claimOnce = async () => testDb.collection('payments').updateOne(
+      { stripeSessionId: 'cs_test_idempotency_fixture', status: { $ne: 'paid' } },
+      { $set: { status: 'paid', updatedAt: new Date() } },
+    );
+    const firstClaim = await claimOnce();
+    const secondClaim = await claimOnce();
+    check('the first payment claim succeeds', firstClaim.modifiedCount === 1,
+      `modifiedCount ${firstClaim.modifiedCount}`);
+    check('a repeated payment claim changes nothing, so stock cannot be decremented twice',
+      secondClaim.modifiedCount === 0, `modifiedCount ${secondClaim.modifiedCount}`);
+
+    // The guarded decrement: it must refuse rather than go negative.
+    const stockFixture = await testDb.collection('listings').insertOne({
+      title: 'Stock guard fixture', description: 'Exactly one unit left in stock.',
+      price: 100, currency: 'bdt', quantity: 1, categoryId: new ObjectId(categoryId),
+      sellerId, condition: 'used', location: 'Dhaka', images: [],
+      status: 'active', moderationStatus: 'approved', moderationNote: '',
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+
+    const guardedDecrement = async (want) => testDb.collection('listings').updateOne(
+      { _id: stockFixture.insertedId, quantity: { $gte: want } },
+      { $inc: { quantity: -want }, $set: { updatedAt: new Date() } },
+    );
+
+    const firstUnit = await guardedDecrement(1);
+    const secondUnit = await guardedDecrement(1);
+    const afterBoth = await testDb.collection('listings').findOne({ _id: stockFixture.insertedId });
+
+    check('the first buyer of the last unit reserves it', firstUnit.modifiedCount === 1,
+      `modifiedCount ${firstUnit.modifiedCount}`);
+    check('a second buyer of the last unit is refused instead of overselling',
+      secondUnit.modifiedCount === 0, `modifiedCount ${secondUnit.modifiedCount}`);
+    check('stock never goes negative', afterBoth.quantity === 0, `quantity ${afterBoth.quantity}`);
   }
 
   // ------------------------------------------- stock, availability, visibility

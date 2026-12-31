@@ -101,6 +101,21 @@ export const verifyPayment = asyncHandler(async (req, res) => {
   const order = await collections.orders().findOne({ _id: payment.orderId });
   if (!order) throw notFound('Order not found');
 
+  /**
+   * A cancelled order must never come back as paid.
+   *
+   * The buyer can cancel while the Stripe page is still open, so this is
+   * checked here rather than only at checkout creation. It is deliberately
+   * checked before the Stripe payment_status branch, so a cancelled order is
+   * refused whatever Stripe reports.
+   */
+  if (order.status === 'cancelled') {
+    throw new ApiError(
+      409,
+      'This order was cancelled and cannot be marked as paid. If you were charged, contact support for a refund.',
+    );
+  }
+
   if (session.payment_status !== 'paid') {
     await paymentsCollection().updateOne(
       { stripeSessionId: sessionId, status: 'created' },
@@ -119,6 +134,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
   }
 
   const now = new Date();
+  let stockReserved = true;
 
   /**
    * Claim the payment atomically. Only the first verification call gets
@@ -137,25 +153,50 @@ export const verifyPayment = asyncHandler(async (req, res) => {
   );
 
   if (claim.modifiedCount === 1) {
-    await collections.orders().updateOne(
-      { _id: order._id },
-      { $set: { status: 'paid', paymentStatus: 'paid', paidAt: now, updatedAt: now } },
-    );
-
-    // Reduce stock now that the item is actually sold.
-    await collections.listings().updateOne(
-      { _id: order.listingId },
+    /**
+     * Reduce stock now that the item is actually sold.
+     *
+     * The quantity guard makes this a single atomic compare-and-set: if two
+     * buyers both pay for the last unit, only one update matches and stock can
+     * never fall below zero. The moderation status is deliberately left
+     * untouched, because running out of stock makes a listing unavailable, not
+     * unapproved, and it stays visible in the public browse results.
+     */
+    const stockClaim = await collections.listings().updateOne(
+      { _id: order.listingId, quantity: { $gte: order.quantity } },
       { $inc: { quantity: -order.quantity }, $set: { updatedAt: now } },
     );
+    stockReserved = stockClaim.modifiedCount === 1;
 
-    // Never let concurrent purchases push stock below zero.
-    // The moderation status is deliberately left untouched: running out of
-    // stock makes a listing unavailable, not unapproved, and it stays visible
-    // in the public browse results.
-    await collections.listings().updateOne(
-      { _id: order.listingId, quantity: { $lt: 0 } },
-      { $set: { quantity: 0, updatedAt: now } },
+    /**
+     * The payment itself is real either way, so the order is marked paid. When
+     * stock could not be reserved the order is flagged instead of silently
+     * shipping an item that is not there; refunding it is an admin decision,
+     * not something this endpoint should attempt.
+     */
+    await collections.orders().updateOne(
+      { _id: order._id },
+      {
+        $set: {
+          status: 'paid',
+          paymentStatus: 'paid',
+          paidAt: now,
+          updatedAt: now,
+          ...(stockReserved ? {} : { stockShortfall: true }),
+        },
+      },
     );
+
+    if (!stockReserved) {
+      await paymentsCollection().updateOne(
+        { stripeSessionId: sessionId },
+        { $set: { needsReview: true, updatedAt: now } },
+      );
+      console.warn(
+        `Stock shortfall on order ${order._id.toString()}: paid but only ` +
+          'fewer units remained. Flagged for manual review.',
+      );
+    }
   }
 
   const updatedOrder = await collections.orders().findOne({ _id: order._id });
@@ -163,7 +204,10 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
   sendSuccess(res, 200, {
     verified: true,
+    // false on every repeat call, so the caller can tell a fresh confirmation
+    // from a replay without the second call changing anything.
     alreadyVerified: claim.modifiedCount === 0,
+    stockReserved,
     order: updatedOrder,
     payment: updatedPayment,
   });

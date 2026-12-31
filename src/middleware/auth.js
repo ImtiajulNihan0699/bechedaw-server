@@ -155,20 +155,36 @@ export function isOwnerOrAdmin(user, ownerId) {
 }
 
 /**
- * Purchasing is limited to plain buyer accounts.
+ * Purchasing is open to buyers and to approved sellers.
  *
- * Admin and seller accounts keep every management permission they already
- * had; this guard only blocks the act of buying, so it is applied to order
- * creation and checkout, never to the management routes.
+ * The marketplace requires "My Purchases (Seller also as Buyer)", so an
+ * approved seller shops on exactly the same terms as a plain buyer. A seller
+ * whose application is still pending or was rejected holds no seller
+ * privileges, so they are refused here as well.
+ *
+ * Admin accounts stay excluded: an administrator moderates the marketplace
+ * rather than trading in it.
+ *
+ * This guard answers only "may this account buy at all". Buying one's own
+ * listing is refused separately in createOrder, which is the only place the
+ * listing's seller is known. Role and sellerStatus are read from req.user,
+ * which requireAuth loads from the database, so neither can be supplied by
+ * the client.
  */
-export function requireBuyer(req, res, next) {
+export function requirePurchaser(req, res, next) {
   if (!req.user) return next(unauthorized());
 
-  if (req.user.role !== 'user') {
-    const accountType = req.user.role === 'admin' ? 'Admin' : 'Seller';
+  if (req.user.role === 'admin') {
     return next(
-      forbidden(`${accountType} accounts cannot purchase products. Please use a buyer account to make a purchase.`),
+      forbidden('Admin accounts cannot purchase products. Please use a buyer or seller account to make a purchase.'),
     );
   }
+
+  if (req.user.role === 'seller' && req.user.sellerStatus !== 'approved') {
+    return next(
+      forbidden(`Your seller application is "${req.user.sellerStatus}". An admin must approve it before you can trade on the marketplace.`),
+    );
+  }
+
   next();
 }
